@@ -116,13 +116,44 @@ def smooth(x: np.ndarray, sigma_s: float) -> np.ndarray:
 
 def parse_time(t) -> float | None:
     """'1:02:03', '62:03', '3723' or '' -> seconds."""
-    if t is None or str(t).strip() == "":
+    if t is None or str(t).strip(" ,") == "":
         return None
+    t = str(t).strip(" ,").lower()
+    m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?", t)
+    if m and any(m.groups()):
+        h, mi, se = (float(x) if x else 0.0 for x in m.groups())
+        return h * 3600 + mi * 60 + se
     parts = [float(x) for x in str(t).strip().split(":")]
     sec = 0.0
     for x in parts:
         sec = sec * 60 + x
     return sec
+
+
+def split_url_time(src: str):
+    """'https://twitch.tv/videos/1?t=3h0m35s,' -> ('https://twitch.tv/videos/1', 10835.0)"""
+    from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+    src = src.strip().strip(",;")
+    if not re.match(r"^https?://", src):
+        return src, None
+    u = urlsplit(src)
+    q = parse_qsl(u.query, keep_blank_values=True)
+    t = next((v for k, v in q if k in ("t", "start", "time_continue")), None)
+    q = [(k, v) for k, v in q if k not in ("t", "start", "time_continue")]
+    return urlunsplit((u.scheme, u.netloc, u.path, urlencode(q), "")), parse_time(t)
+
+
+def parse_moments(text: str | None) -> list[float]:
+    if not text:
+        return []
+    out = []
+    for part in re.split(r"[,;\n ]+", text.strip()):
+        if part:
+            v = parse_time(part)
+            if v is None:
+                sys.exit(f"Could not read timestamp '{part}' - use like 3:00:35 or 3h0m35s")
+            out.append(v)
+    return sorted(set(out))
 
 
 def ensure_space(folder: Path, need_bytes: float, what: str):
@@ -723,6 +754,64 @@ def build_finals(clips_out: list[Path], durs: list[float], platforms: list[str],
     return finals
 
 
+def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, center, first_idx):
+    src, offset = fetch_input(src_in, workdir, start_s, end_s, args.quality)
+    info = probe(src)
+    if not info["has_video"]:
+        sys.exit("No video stream found.")
+    dur = info["duration"]
+    log(f"Input section: {fmt_time(offset)} -> {fmt_time(offset + dur)}  ({info['width']}x{info['height']})")
+    length = min(args.length, dur)
+    min_len, max_len = min(args.min_len, length), max(args.max_len, length)
+
+    log("Step 1/4  analysing audio + scenes ...")
+    if info["has_audio"]:
+        loud, bright = analyze_audio(src, dur)
+    else:
+        k = int(dur / HOP)
+        loud, bright = np.full(k, -60, np.float32), np.zeros(k, np.float32)
+    scenes = analyze_scenes(src, len(loud), args.fast)
+    score, silent = excitement_curve(loud, bright, scenes)
+    if center is not None:
+        # trust the timestamp: strongly prefer the action right around it
+        t = np.arange(len(score)) * HOP
+        score = score + 3.0 * np.exp(-0.5 * ((t - (center - offset + 8)) / 20) ** 2)
+
+    n_cand = n * 3 if tr else n
+    log(f"Step 2/4  finding the best moment(s) ...")
+    cands = pick_moments(score, dur, n_cand, length)
+    for c in cands:
+        snap_to_silence(c, silent, dur, min_len, max_len)
+    if tr:
+        log("Step 3/4  transcribing + hype-word ranking ...")
+        for i, c in enumerate(cands, 1):
+            print(f"\r[clipforge]   {i}/{len(cands)}", end="", flush=True)
+            enrich_with_transcript(c, tr, src, dur, min_len, max_len, workdir)
+        print()
+    else:
+        log("Step 3/4  (skipped transcription)")
+    cands.sort(key=lambda c: c.score, reverse=True)
+    final: list[Clip] = []
+    for c in cands:
+        if not any(c.start < f.end and c.end > f.start for f in final):
+            final.append(c)
+        if len(final) >= n:
+            break
+    ranked = list(final)
+    if args.order == "time":
+        final.sort(key=lambda c: c.start)
+
+    log(f"Step 4/4  rendering {len(final)} clip(s) (layout={args.layout}) ...")
+    results = []
+    for i, c in enumerate(final):
+        idx = first_idx + i
+        log(f"  clip {idx}: {fmt_time(c.start + offset)} -> {fmt_time(c.end + offset)} "
+            f"({c.dur:.0f}s{', hype: ' + ', '.join(c.hype_hits) if c.hype_hits else ''})")
+        out, title = render_clip(args, src, info, c, idx, outdir, workdir, font)
+        results.append((out, title, c, offset, ranked.index(c) + 1))
+    return results
+
+
 # ----------------------------------------------------------------------------- main
 def main(argv=None):
     ap = argparse.ArgumentParser(
@@ -736,7 +825,7 @@ def main(argv=None):
     ap.add_argument("input", help="video file or URL (URL needs yt-dlp)")
     ap.add_argument("-o", "--out", default="clips_out", help="output folder (default: clips_out)")
     ap.add_argument("-n", "--num", type=int, default=5, help="number of clips (default 5)")
-    ap.add_argument("--length", type=float, default=35, help="target clip length seconds (default 35)")
+    ap.add_argument("--length", type=float, default=30, help="target clip length seconds (default 30)")
     ap.add_argument("--min-len", type=float, default=15)
     ap.add_argument("--max-len", type=float, default=60)
     ap.add_argument("--layout", choices=["blur", "crop", "stack", "landscape"], default="blur",
@@ -771,6 +860,11 @@ def main(argv=None):
     ap.add_argument("--preset", default="veryfast")
     ap.add_argument("--encoder", default="libx264", help="libx264 | h264_nvenc | h264_qsv | h264_amf")
     ap.add_argument("--keep-temp", action="store_true")
+    ap.add_argument("-m", "--moments", default=None,
+                    help="timestamps of great moments, e.g. '3:00:35, 1:22:10' -> one clip each, "
+                         "downloads only ~2 min around each (a link with ?t=3h0m35s works too)")
+    ap.add_argument("--before", type=float, default=60, help="seconds to grab before each moment (default 60)")
+    ap.add_argument("--after", type=float, default=60, help="seconds to grab after each moment (default 60)")
     ap.add_argument("--start", default=None, help="only use the video from this time, e.g. 1:30:00")
     ap.add_argument("--end", default=None, help="only use the video up to this time, e.g. 2:30:00")
     ap.add_argument("--quality", choices=["480", "720", "1080", "best"], default="720",
@@ -790,82 +884,51 @@ def main(argv=None):
     clean_leftovers(temp_base)
     workdir = Path(tempfile.mkdtemp(prefix="clipforge_", dir=temp_base))
     try:
-        start_s, end_s = parse_time(args.start), parse_time(args.end)
-        src, offset = fetch_input(args.input, workdir, start_s, end_s, args.quality)
-        info = probe(src)
-        if not info["has_video"]:
-            sys.exit("No video stream found.")
-        dur = info["duration"]
-        log(f"Input: {src}  ({fmt_time(dur)}, {info['width']}x{info['height']})")
-        args.length = min(args.length, dur)
-        args.min_len = min(args.min_len, args.length)
-        args.max_len = max(args.max_len, args.length)
-
-        # 1. analysis
-        log("Step 1/4  analysing audio + scenes ...")
-        if info["has_audio"]:
-            loud, bright = analyze_audio(src, dur)
-        else:
-            n = int(dur / HOP)
-            loud, bright = np.full(n, -60, np.float32), np.zeros(n, np.float32)
-        scenes = analyze_scenes(src, len(loud), args.fast)
-        score, silent = excitement_curve(loud, bright, scenes)
-
-        # 2. candidates
-        use_whisper = not args.no_captions
+        src_in, url_t = split_url_time(args.input)
+        moments = parse_moments(args.moments)
+        if not moments and url_t is not None and args.start is None and args.end is None:
+            moments = [url_t]
+            log(f"Timestamp found in link: {fmt_time(url_t)}")
         tr = None
-        if use_whisper:
+        if not args.no_captions:
             try:
                 tr = Transcriber(args.whisper_model, args.language)
             except ImportError:
                 log("faster-whisper not installed -> no captions (pip install faster-whisper)")
             except Exception as e:
                 log(f"Whisper failed to load ({e}) -> no captions")
-        n_cand = args.num * 3 if tr else args.num
-        log(f"Step 2/4  finding the best moments ({n_cand} candidates) ...")
-        cands = pick_moments(score, dur, n_cand, args.length)
-        for c in cands:
-            snap_to_silence(c, silent, dur, args.min_len, args.max_len)
-
-        # 3. transcript re-ranking
-        if tr:
-            log("Step 3/4  transcribing candidates + hype-word ranking ...")
-            for i, c in enumerate(cands, 1):
-                print(f"\r[clipforge]   {i}/{len(cands)}", end="", flush=True)
-                enrich_with_transcript(c, tr, src, dur, args.min_len, args.max_len, workdir)
-            print()
-        else:
-            log("Step 3/4  (skipped transcription)")
-        cands.sort(key=lambda c: c.score, reverse=True)
-        final: list[Clip] = []
-        for c in cands:  # re-check overlap after boundary snapping
-            if not any(c.start < f.end and c.end > f.start for f in final):
-                final.append(c)
-            if len(final) >= args.num:
-                break
-        ranked = list(final)
-        if args.order == "time":
-            final.sort(key=lambda c: c.start)
-
-        # 4. render
         font = pick_font(args.font)
-        log(f"Step 4/4  rendering {len(final)} clips (layout={args.layout}, font={font}) ...")
-        outputs, report = [], []
-        for i, c in enumerate(final, 1):
-            log(f"  clip {i}/{len(final)}: {fmt_time(c.start + offset)} -> {fmt_time(c.end + offset)} "
-                f"({c.dur:.0f}s, score {c.score:.2f}{', hype: ' + ', '.join(c.hype_hits) if c.hype_hits else ''})")
-            out, title = render_clip(args, src, info, c, i, outdir, workdir, font)
-            outputs.append(out)
-            report.append({"file": out.name, "thumbnail": out.with_suffix(".jpg").name, "title": title,
-                           "rank": ranked.index(c) + 1, "start": round(c.start + offset, 2), "end": round(c.end + offset, 2),
-                           "start_hms": fmt_time(c.start + offset), "peak_hms": fmt_time(c.peak + offset),
-                           "score": round(c.score, 3), "hype_words": c.hype_hits, "transcript": c.text})
-        if args.reel and outputs:
+
+        if moments:
+            log(f"Moment mode: {len(moments)} timestamp(s) -> 1 clip each, downloading only "
+                f"{args.before:.0f}s before / {args.after:.0f}s after each one")
+            jobs = [(max(0.0, m - args.before), m + args.after, 1, m) for m in moments]
+        else:
+            jobs = [(parse_time(args.start), parse_time(args.end), args.num, None)]
+
+        outputs, durs, report = [], [], []
+        for ji, (js, je, n, center) in enumerate(jobs, 1):
+            if center is not None:
+                log(f"=== Moment {ji}/{len(jobs)} at {fmt_time(center)} ===")
+            jdir = Path(tempfile.mkdtemp(prefix="job_", dir=workdir))
+            try:
+                for out, title, c, offset, rank in process_job(args, tr, font, src_in, jdir, outdir,
+                                                               js, je, n, center, len(outputs) + 1):
+                    outputs.append(out)
+                    durs.append(c.dur)
+                    report.append({"file": out.name, "thumbnail": out.with_suffix(".jpg").name,
+                                   "title": title, "rank": rank, "moment": fmt_time(center) if center else None,
+                                   "start": round(c.start + offset, 2), "end": round(c.end + offset, 2),
+                                   "start_hms": fmt_time(c.start + offset), "peak_hms": fmt_time(c.peak + offset),
+                                   "score": round(c.score, 3), "hype_words": c.hype_hits, "transcript": c.text})
+            finally:
+                remove_dir(jdir)  # free the space right away
+        if args.reel and len(outputs) > 1:
             plats = list(PLATFORMS) if args.platform == "all" else [args.platform]
-            for f in build_finals(outputs, [c.dur for c in final], plats, outdir, workdir):
+            for f in build_finals(outputs, durs, plats, outdir, workdir):
                 log(f"Final video: {f}")
         (outdir / "clips.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-        log(f"Done! {len(outputs)} clips in {outdir.resolve()}")
+        log(f"Done! {len(outputs)} clip(s) in {outdir.resolve()}")
     finally:
         if args.keep_temp:
             log(f"temp files kept in {workdir}")

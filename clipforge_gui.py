@@ -25,7 +25,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("ClipForge - auto clipper")
-        self.geometry("780x720")
+        self.geometry("820x860")
         self.q = queue.Queue()
         self.after(100, self.poll)
         f = ttk.Frame(self, padding=12)
@@ -49,26 +49,42 @@ class App(tk.Tk):
                     row=row, column=2, padx=4)
             row += 1
 
-        add("Video file or URL", "input", browse="file")
-        add("Output folder (needs free space!)", "out", str(Path.home() / "ClipForge_output"), browse="dir")
-        add("Start time (optional, e.g. 1:00:00)", "start", "")
-        add("End time (optional, e.g. 2:00:00)", "end", "")
+        def header(text):
+            nonlocal row
+            ttk.Label(f, text=text, font=("Segoe UI", 10, "bold")).grid(
+                row=row, column=0, columnspan=3, sticky="w", pady=(10, 2))
+            row += 1
+
+        header("1. What to clip")
+        add("Stream link or video file", "input", browse="file")
+        add("Timestamps (e.g. 3:00:35, 1:22:10)", "moments", "")
+        ttk.Label(f, foreground="#666", text="Tip: a Twitch link with ?t=3h0m35s works alone. One clip per "
+                  "timestamp, only ~2 min downloaded each. Leave empty to scan the whole video / range below.",
+                  wraplength=560).grid(row=row, column=1, columnspan=2, sticky="w")
+        row += 1
+        add("…or scan from (optional)", "start", "")
+        add("…to (optional)", "end", "")
+        add("Clips when scanning", "num", "5")
+
+        header("2. Output")
+        add("Save clips to (needs free space)", "out", str(Path.home() / "ClipForge_output"), browse="dir")
+        add("Final videos for", "platform", "all", widget="combo", values=["all", "youtube", "insta", "snap"])
         add("Download quality", "quality", "720", widget="combo", values=["480", "720", "1080", "best"])
-        add("Number of clips", "num", "5")
-        add("Clip length (sec)", "length", "35")
+
+        header("3. Style")
+        add("Clip length (sec)", "length", "30")
         add("Layout", "layout", "blur", widget="combo", values=["blur", "crop", "stack", "landscape"])
         add("Facecam box (stack only) x:y:w:h", "facecam", "0.75:0:0.25:0.3")
-        add("Voiceover ('auto', 'off' or text)", "voiceover", "auto")
+        add("Caption colour", "caption_color", "yellow", widget="combo",
+            values=["yellow", "green", "red", "cyan", "pink"])
+        add("Voiceover ('off', 'auto' or your text)", "voiceover", "off")
         add("Voice", "voice", "en-US-GuyNeural", widget="combo",
             values=["en-US-GuyNeural", "en-US-AriaNeural", "en-US-ChristopherNeural",
                     "en-GB-RyanNeural", "en-IN-PrabhatNeural", "hi-IN-MadhurNeural", "es-ES-AlvaroNeural"])
         add("Outro text (optional)", "outro", "Follow for more!")
         add("Background music (file/folder)", "music", "", browse="dir")
-        add("Caption colour", "caption_color", "yellow", widget="combo",
-            values=["yellow", "green", "red", "cyan", "pink"])
-        add("Whisper model", "whisper_model", "base", widget="combo",
-            values=["tiny", "base", "small", "medium", "large-v3"])
-        add("Final videos for", "platform", "all", widget="combo", values=["all", "youtube", "insta", "snap"])
+        add("Caption accuracy (Whisper)", "whisper_model", "base", widget="combo",
+            values=["tiny", "base", "small", "medium"])
         self.captions = tk.BooleanVar(value=True)
         ttk.Checkbutton(f, text="Captions (Whisper)", variable=self.captions).grid(row=row, column=1, sticky="w")
         row += 1
@@ -78,6 +94,26 @@ class App(tk.Tk):
         self.log = tk.Text(f, height=14, bg="#111", fg="#ddd")
         self.log.grid(row=row, column=0, columnspan=3, sticky="nsew")
         f.rowconfigure(row, weight=1)
+        self.load_settings()
+
+    SETTINGS = Path.home() / ".clipforge_settings.json"
+
+    def load_settings(self):
+        try:
+            import json
+            data = json.loads(self.SETTINGS.read_text(encoding="utf-8"))
+            for k, v in data.items():
+                if k in self.vars and k not in ("input", "moments"):
+                    self.vars[k].set(v)
+        except Exception:
+            pass
+
+    def save_settings(self):
+        try:
+            import json
+            self.SETTINGS.write_text(json.dumps({k: v.get() for k, v in self.vars.items()}), encoding="utf-8")
+        except Exception:
+            pass
 
     def browse(self, var, kind):
         p = filedialog.askopenfilename() if kind == "file" else filedialog.askdirectory()
@@ -87,13 +123,16 @@ class App(tk.Tk):
     def start(self):
         v = {k: x.get().strip() for k, x in self.vars.items()}
         if not v["input"]:
-            messagebox.showerror("ClipForge", "Pick a video first")
+            messagebox.showerror("ClipForge", "Paste a stream link or pick a video first")
             return
+        self.save_settings()
         cmd = [v["input"], "-o", v["out"],
                "-n", v["num"], "--length", v["length"], "--layout", v["layout"],
                "--voiceover", v["voiceover"] or "off", "--voice", v["voice"],
                "--caption-color", v["caption_color"], "--whisper-model", v["whisper_model"],
                "--platform", v["platform"]]
+        if v["moments"]:
+            cmd += ["--moments", v["moments"]]
         if v["start"]:
             cmd += ["--start", v["start"]]
         if v["end"]:
@@ -143,7 +182,12 @@ class App(tk.Tk):
     def done(self, code, out):
         self.btn.config(state="normal")
         if code == 0:
-            messagebox.showinfo("ClipForge", f"Done! Clips saved in:\n{out}")
+            if messagebox.askyesno("ClipForge", f"Done! Clips saved in:\n{out}\n\nOpen the folder?"):
+                try:
+                    import os
+                    os.startfile(out)  # Windows
+                except Exception:
+                    pass
         else:
             messagebox.showerror("ClipForge", "Something went wrong - see the log.")
 

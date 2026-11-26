@@ -31,6 +31,17 @@ If the clips together are longer than a platform allows, the final is split into
 Each single `clip_XX` (default 35 s) also works on its own on every platform.
 Only want one platform? Use `--platform insta`, `youtube` or `snap`.
 
+## Moment mode (best + smallest)
+Found a great moment? Paste the link with its timestamp (e.g. a Twitch "Share at current time" link
+`...videos/123?t=3h0m35s`) or type timestamps like `3:00:35, 1:22:10`.
+ClipForge downloads only ~2 minutes around each one (~30-60 MB at 720p) and makes one finished clip per timestamp.
+```bash
+python clipforge.py "https://www.twitch.tv/videos/2939504732?t=3h0m35s"
+```
+```bash
+python clipforge.py "https://www.twitch.tv/videos/2939504732" -m "3:00:35, 1:22:10"
+```
+
 ## Install (Windows / Mac / Linux)
 1. Install **Python 3.9+** and **ffmpeg** (Windows: `winget install ffmpeg`, Mac: `brew install ffmpeg`, Linux: `sudo apt install ffmpeg`).
 2. In this folder:
@@ -68,6 +79,7 @@ python clipforge.py "https://www.twitch.tv/videos/123456789" -n 8
 ### Useful options
 | Option | Meaning |
 |---|---|
+| `-m "3:00:35, 1:22:10"` | moment mode: one clip per timestamp (`--before` / `--after` seconds to grab, default 60) |
 | `--start 1:00:00 --end 2:00:00` | only clip this part of the stream (downloads just that part - much faster and smaller) |
 | `--quality 720` | download quality for links: 480 / 720 (default) / 1080 / best |
 | `-n 8` | number of clips |
