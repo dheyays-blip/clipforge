@@ -1,0 +1,789 @@
+#!/usr/bin/env python3
+"""
+ClipForge - turn long streams / gameplay VODs into short, finished highlight clips.
+
+Pipeline
+  1. Analyse the whole video: loudness, sudden volume spikes, "excited" bright audio,
+     and scene cuts -> an excitement score for every half second.
+  2. Pick the best non-overlapping moments (the climax lands ~65% into each clip,
+     so viewers get the build-up AND the reaction).
+  3. (optional, recommended) Transcribe candidate moments with Whisper, boost clips
+     with hype words ("no way", "let's go", "clip that"...), snap cuts to sentence edges.
+  4. Render each clip: 9:16 vertical (blur / crop / facecam-stack) or 16:9,
+     word-by-word animated captions, hook title, punch-in zoom on the peak,
+     progress bar, fades, AI voiceover hook (+ outro), background music that
+     auto-ducks under the gameplay, loudness normalised to -14 LUFS.
+  5. Join everything into one final highlight reel + thumbnails + a JSON report.
+
+Requires: ffmpeg + ffprobe on PATH, Python 3.9+, numpy.
+Optional: faster-whisper (captions), edge-tts or pyttsx3 (voiceover), yt-dlp (URLs).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+
+def _bundled(name: str) -> str:
+    """Use ffmpeg.exe/ffprobe.exe shipped next to ClipForge.exe when running as the packaged app."""
+    exe = name + (".exe" if os.name == "nt" else "")
+    for d in (Path(sys.executable).parent, Path(getattr(sys, "_MEIPASS", "")), Path(__file__).parent):
+        if (d / exe).is_file():
+            return str(d / exe)
+    return name
+
+
+FFMPEG = os.environ.get("FFMPEG") or _bundled("ffmpeg")
+FFPROBE = os.environ.get("FFPROBE") or _bundled("ffprobe")
+# don't flash a black console window for every ffmpeg call on Windows
+NOWIN = {"creationflags": 0x08000000} if os.name == "nt" else {}
+HOP = 0.5  # analysis resolution in seconds
+
+# phrase -> weight. Matched on the lower-cased transcript.
+HYPE_PHRASES = {
+    "no way": 2.0, "let's go": 2.0, "lets go": 2.0, "oh my god": 2.0, "omg": 1.5,
+    "clip that": 3.0, "clip it": 3.0, "what the": 1.5, "holy": 1.5, "insane": 1.5,
+    "crazy": 1.2, "are you kidding": 2.0, "you're kidding": 1.5, "unbelievable": 1.5,
+    "oh no": 1.5, "wait wait": 1.5, "did you see": 1.5, "clutch": 1.5, "gg": 1.0,
+    "yes": 0.6, "no no no": 2.0, "what": 0.4, "dude": 0.6, "bro": 0.5, "wow": 1.0,
+    "run": 0.5, "help": 0.6, "dead": 0.6, "win": 0.6, "kill": 0.5, "ace": 1.0,
+    "hahaha": 1.5, "haha": 1.0, "lmao": 1.0, "first try": 1.5, "world record": 2.0,
+}
+HOOK_TITLES = ["WAIT FOR IT...", "THIS WAS INSANE", "NO WAY THIS HAPPENED",
+               "CLUTCH MOMENT", "UNBELIEVABLE", "DID THAT JUST HAPPEN?",
+               "WATCH TILL THE END", "PURE CHAOS", "THE BEST MOMENT"]
+HOOK_LINES = ["Wait for it...", "You will not believe what happens next.",
+              "Watch this.", "This moment was absolutely insane.",
+              "Keep watching, it gets crazy.", "Nobody expected this."]
+
+
+# ----------------------------------------------------------------------------- utils
+def log(msg: str) -> None:
+    print(f"[clipforge] {msg}", flush=True)
+
+
+def run(cmd: list[str], cwd: str | None = None) -> subprocess.CompletedProcess:
+    p = subprocess.run(**NOWIN, args=cmd, cwd=cwd, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    if p.returncode != 0:
+        raise RuntimeError(f"Command failed ({p.returncode}): {' '.join(cmd)}\n{p.stderr[-3000:]}")
+    return p
+
+
+def probe(path: str) -> dict:
+    out = run([FFPROBE, "-v", "error", "-show_streams", "-show_format", "-of", "json", path]).stdout
+    data = json.loads(out)
+    v = next((s for s in data["streams"] if s["codec_type"] == "video"), None)
+    a = next((s for s in data["streams"] if s["codec_type"] == "audio"), None)
+    dur = float(data["format"].get("duration") or (v or a or {}).get("duration") or 0)
+    info = {"duration": dur, "has_audio": a is not None, "has_video": v is not None}
+    if v:
+        info["width"], info["height"] = int(v["width"]), int(v["height"])
+        num, den = (v.get("avg_frame_rate") or "30/1").split("/")
+        info["fps"] = float(num) / float(den) if float(den) else 30.0
+    return info
+
+
+def fmt_time(t: float) -> str:
+    t = max(0.0, t)
+    return f"{int(t // 3600):02d}:{int(t % 3600 // 60):02d}:{t % 60:05.2f}"
+
+
+def robust_z(x: np.ndarray) -> np.ndarray:
+    med = np.median(x)
+    mad = np.median(np.abs(x - med)) * 1.4826
+    return (x - med) / (mad + 1e-6)
+
+
+def smooth(x: np.ndarray, sigma_s: float) -> np.ndarray:
+    sigma = max(sigma_s / HOP, 1e-3)
+    r = int(3 * sigma) + 1
+    k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2)
+    k /= k.sum()
+    return np.convolve(np.pad(x, r, mode="edge"), k, mode="valid")
+
+
+def fetch_input(src: str, workdir: Path) -> str:
+    if re.match(r"^https?://", src):
+        log("Downloading video ...")
+        try:
+            import yt_dlp
+        except ImportError:
+            sys.exit("Input is a URL but yt-dlp is not installed (pip install yt-dlp).")
+        opts = {"format": "bv*[height<=1080]+ba/b", "merge_output_format": "mp4",
+                "outtmpl": str(workdir / "source.%(ext)s"), "quiet": True, "noprogress": True}
+        if os.path.isabs(FFMPEG):
+            opts["ffmpeg_location"] = str(Path(FFMPEG).parent)
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([src])
+        return str(next(workdir.glob("source.*")))
+    if not os.path.exists(src):
+        sys.exit(f"Input not found: {src}")
+    return src
+
+
+# ----------------------------------------------------------------------------- analysis
+def analyze_audio(path: str, duration: float):
+    """Stream audio through ffmpeg (low memory, works on 10h+ VODs)."""
+    sr = 8000
+    n = int(sr * HOP)
+    proc = subprocess.Popen(**NOWIN, args=[FFMPEG, "-v", "error", "-i", path, "-vn", "-ac", "1", "-ar", str(sr),
+                             "-f", "s16le", "-"], stdout=subprocess.PIPE)
+    freqs = np.fft.rfftfreq(n, 1 / sr)
+    hi_mask = freqs > 1000
+    win = np.hanning(n).astype(np.float32)
+    loud, bright = [], []
+    buf = b""
+    total = max(1, int(duration / HOP))
+    while True:
+        chunk = proc.stdout.read(n * 2 * 600)
+        if not chunk:
+            break
+        buf += chunk
+        k = len(buf) // (n * 2)
+        if not k:
+            continue
+        frames = np.frombuffer(buf[:k * n * 2], dtype=np.int16).astype(np.float32).reshape(k, n) / 32768
+        buf = buf[k * n * 2:]
+        rms = np.sqrt((frames ** 2).mean(axis=1) + 1e-12)
+        loud.extend(20 * np.log10(rms + 1e-6))
+        spec = np.abs(np.fft.rfft(frames * win, axis=1)) ** 2
+        bright.extend(spec[:, hi_mask].sum(1) / (spec.sum(1) + 1e-10))
+        pct = min(100, len(loud) * 100 // total)
+        print(f"\r[clipforge]   audio analysis {pct:3d}%", end="", flush=True)
+    proc.wait()
+    print()
+    return np.array(loud, dtype=np.float32), np.array(bright, dtype=np.float32)
+
+
+def analyze_scenes(path: str, n_hops: int, fast: bool) -> np.ndarray:
+    cmd = [FFMPEG, "-hide_banner", "-nostats"]
+    if fast:
+        cmd += ["-skip_frame", "nokey"]
+    cmd += ["-i", path, "-an", "-sn", "-vf",
+            "scale=160:-2,select='gt(scene\\,0.30)',showinfo", "-f", "null", "-"]
+    proc = subprocess.Popen(**NOWIN, args=cmd, stderr=subprocess.PIPE, text=True, errors="replace")
+    counts = np.zeros(n_hops, dtype=np.float32)
+    pat = re.compile(r"pts_time:([\d.]+)")
+    for line in proc.stderr:
+        m = pat.search(line)
+        if m:
+            i = int(float(m.group(1)) / HOP)
+            if 0 <= i < n_hops:
+                counts[i] += 1
+    proc.wait()
+    return counts
+
+
+def excitement_curve(loud, bright, scenes):
+    n = len(loud)
+    # spike = how much louder than the previous ~10 seconds
+    c = np.concatenate([[0], np.cumsum(loud)])
+    w = int(10 / HOP)
+    idx = np.arange(n)
+    lo = np.maximum(0, idx - w)
+    prev_mean = np.where(idx > 0, (c[idx] - c[lo]) / np.maximum(1, idx - lo), loud)
+    spike = np.clip(loud - prev_mean, 0, None)
+
+    zl = np.clip(robust_z(smooth(loud, 1.0)), -3, 6)
+    zs = np.clip(robust_z(smooth(spike, 1.0)), -3, 6)
+    zb = np.clip(robust_z(smooth(bright, 1.0)), -3, 6)
+    zc = np.clip(robust_z(smooth(scenes[:n], 2.0)), -3, 6) if scenes is not None else 0
+    score = 0.45 * zl + 0.35 * zs + 0.10 * zb + 0.10 * zc
+    silent = loud < np.percentile(loud, 25)
+    return smooth(score, 1.5), silent
+
+
+# ----------------------------------------------------------------------------- clips
+@dataclass
+class Clip:
+    start: float
+    end: float
+    peak: float
+    score: float
+    title: str = ""
+    text: str = ""
+    words: list = field(default_factory=list)      # (start, end, word) absolute seconds
+    segments: list = field(default_factory=list)   # (start, end, text) absolute seconds
+    hype_hits: list = field(default_factory=list)
+
+    @property
+    def dur(self):
+        return self.end - self.start
+
+
+def pick_moments(score, duration, n, length, gap=3.0, peak_pos=0.65):
+    chosen: list[Clip] = []
+    for i in np.argsort(score)[::-1]:
+        t = i * HOP
+        s = t - peak_pos * length
+        e = s + length
+        if s < 0:
+            s, e = 0.0, min(length, duration)
+        if e > duration:
+            e, s = duration, max(0.0, duration - length)
+        if any(s < c.end + gap and e > c.start - gap for c in chosen):
+            continue
+        lo, hi = int(s / HOP), max(int(s / HOP) + 1, int(e / HOP))
+        win_score = float(score[i] * 0.6 + np.mean(score[lo:hi]) * 0.4)
+        chosen.append(Clip(start=s, end=e, peak=t, score=win_score))
+        if len(chosen) >= n:
+            break
+    return chosen
+
+
+def snap_to_silence(clip: Clip, silent, duration, min_len, max_len):
+    def nearest_quiet(t, before, after):
+        best = None
+        for j in range(int((t - before) / HOP), int((t + after) / HOP) + 1):
+            if 0 <= j < len(silent) and silent[j]:
+                if best is None or abs(j * HOP - t) < abs(best - t):
+                    best = j * HOP
+        return t if best is None else best
+    s = nearest_quiet(clip.start, 2.5, 1.0)
+    e = nearest_quiet(clip.end, 1.0, 2.5)
+    if min_len <= e - s <= max_len and s < clip.peak < e:
+        clip.start, clip.end = max(0.0, s), min(duration, e)
+
+
+class Transcriber:
+    def __init__(self, model_name: str, language: str | None):
+        from faster_whisper import WhisperModel  # noqa
+        device, ctype = "cpu", "int8"
+        try:
+            import ctranslate2
+            if ctranslate2.get_cuda_device_count() > 0:
+                device, ctype = "cuda", "float16"
+        except Exception:
+            pass
+        log(f"Loading Whisper '{model_name}' on {device} ...")
+        self.model = WhisperModel(model_name, device=device, compute_type=ctype)
+        self.language = language
+
+    def transcribe(self, src: str, start: float, end: float, workdir: Path):
+        wav = workdir / f"seg_{start:.1f}.wav"
+        run([FFMPEG, "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}",
+             "-i", src, "-vn", "-ac", "1", "-ar", "16000", str(wav)])
+        segs, _ = self.model.transcribe(str(wav), word_timestamps=True, vad_filter=True,
+                                        language=self.language)
+        words, segments = [], []
+        for sg in segs:
+            segments.append((start + sg.start, start + sg.end, sg.text.strip()))
+            for w in (sg.words or []):
+                words.append((start + w.start, start + w.end, w.word.strip()))
+        wav.unlink(missing_ok=True)
+        return words, segments
+
+
+def hype_score(text: str):
+    t = " " + re.sub(r"[^a-z' ]", " ", text.lower()) + " "
+    hits, total = [], 0.0
+    for p, w in HYPE_PHRASES.items():
+        c = len(re.findall(r"(?<![a-z'])" + re.escape(p) + r"(?![a-z'])", t))
+        if c:
+            hits.append(p)
+            total += w * min(c, 3)
+    return total, hits
+
+
+def enrich_with_transcript(clip: Clip, tr: Transcriber, src, duration, min_len, max_len, workdir):
+    pad = 4.0
+    words, segs = tr.transcribe(src, max(0, clip.start - pad), min(duration, clip.end + pad), workdir)
+    # snap cut points to sentence boundaries so nobody is cut off mid-word
+    starts = [s for s, _, _ in segs if clip.start - 3 <= s <= clip.start + 1.5 and s < clip.peak]
+    ends = [e for _, e, _ in segs if clip.end - 2 <= e <= clip.end + 3 and e > clip.peak]
+    s = min(starts, key=lambda x: abs(x - clip.start)) - 0.15 if starts else clip.start
+    e = max(ends, key=lambda x: abs(x - clip.end)) + 0.35 if ends else clip.end
+    if min_len <= e - s <= max_len:
+        clip.start, clip.end = max(0.0, s), min(duration, e)
+    clip.words = [w for w in words if w[0] >= clip.start - 0.05 and w[1] <= clip.end + 0.05]
+    clip.segments = [g for g in segs if g[1] > clip.start and g[0] < clip.end]
+    clip.text = " ".join(g[2] for g in clip.segments)
+    hs, hits = hype_score(clip.text)
+    wps = len(clip.words) / max(clip.dur, 1)
+    clip.hype_hits = hits
+    clip.score += 0.5 * min(hs, 6) + 0.15 * min(wps, 4)
+
+
+def make_title(clip: Clip, idx: int) -> str:
+    # prefer a short, hype-y line the streamer actually said
+    best, best_s = None, 0.0
+    for _, _, txt in clip.segments:
+        n = len(txt.split())
+        sc, _ = hype_score(txt)
+        if 1 <= n <= 7 and sc > best_s:
+            best, best_s = txt, sc
+    if best and best_s >= 1.0:
+        t = re.sub(r"[^\w' ?!]", "", best).strip().upper()
+        return f'"{t}"'
+    return HOOK_TITLES[idx % len(HOOK_TITLES)]
+
+
+# ----------------------------------------------------------------------------- voice
+_EDGE_OK = True
+
+
+def tts(text: str, out: Path, voice: str) -> Path | None:
+    global _EDGE_OK
+    try:
+        if not _EDGE_OK:
+            raise RuntimeError("edge-tts offline")
+        import asyncio
+        import edge_tts
+        p = out.with_suffix(".mp3")
+        asyncio.run(edge_tts.Communicate(text, voice, rate="+6%").save(str(p)))
+        if p.exists() and p.stat().st_size > 1000:
+            return p
+    except Exception as e:  # offline or not installed
+        if _EDGE_OK:
+            log(f"  edge-tts unavailable ({type(e).__name__}), using offline voice instead")
+        _EDGE_OK = False
+    try:
+        import pyttsx3
+        p = out.with_suffix(".wav")
+        eng = pyttsx3.init()
+        eng.save_to_file(text, str(p))
+        eng.runAndWait()
+        if p.exists() and p.stat().st_size > 1000:
+            return p
+    except Exception:
+        pass
+    for exe in ("espeak-ng", "espeak"):
+        if shutil.which(exe):
+            p = out.with_suffix(".wav")
+            subprocess.run(**NOWIN, args=[exe, "-s", "165", "-w", str(p), text], capture_output=True)
+            if p.exists():
+                return p
+    log("  no TTS engine found -> skipping voiceover (pip install edge-tts)")
+    return None
+
+
+# ----------------------------------------------------------------------------- captions
+def pick_font(user_font: str | None) -> str:
+    if user_font:
+        return user_font
+    prefs = ["Montserrat Black", "Arial Black", "Impact", "Inter Black", "Inter ExtraBold",
+             "Anton", "DejaVu Sans"]
+    if shutil.which("fc-list"):
+        fams = subprocess.run(**NOWIN, args=["fc-list", ":", "family", "style"], capture_output=True,
+                              text=True).stdout.lower()
+        for f in prefs:
+            last = f.split()[-1].lower()
+            base = " ".join(f.split()[:-1]).lower() if len(f.split()) > 1 else f.lower()
+            if f.lower() in fams or (base in fams and last in fams):
+                return f
+    return "Arial Black"
+
+
+def ass_time(t: float) -> str:
+    t = max(0.0, t)
+    cs = int(round(t * 100))
+    return f"{cs // 360000}:{cs // 6000 % 60:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
+
+
+def ass_clean(s: str) -> str:
+    return s.replace("\\", "").replace("{", "(").replace("}", ")").replace("\n", " ")
+
+
+def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, words_per_line=3):
+    D = clip.dur
+    cs = int(H * (0.052 if vertical else 0.07))
+    ts = int(H * (0.040 if vertical else 0.06))
+    mv = int(H * (0.27 if vertical else 0.08))
+    hl = {"yellow": "&H0000FFFF&", "green": "&H0000FF7F&", "red": "&H004040FF&",
+          "cyan": "&H00FFFF00&", "pink": "&H00B469FF&"}.get(cap_color, "&H0000FFFF&")
+    lines = [
+        "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {W}", f"PlayResY: {H}",
+        "WrapStyle: 0", "ScaledBorderAndShadow: yes", "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: Cap,{font},{cs},&H00FFFFFF,&H000000FF,&H00000000,&H96000000,-1,0,0,0,100,100,1,0,1,"
+        f"{max(3, cs // 12)},{max(2, cs // 25)},2,60,60,{mv},1",
+        f"Style: Title,{font},{ts},&H00101010,&H000000FF,&H0000D7FF,&H64000000,-1,0,0,0,100,100,1,0,3,"
+        f"{max(8, ts // 4)},0,8,80,80,{int(H * (0.13 if vertical else 0.06))},1",
+        f"Style: Outro,{font},{ts},&H00FFFFFF,&H000000FF,&H00000000,&H96000000,-1,0,0,0,100,100,1,0,1,"
+        f"{max(3, ts // 12)},2,5,80,80,0,1",
+        "", "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    if title:
+        lines.append(f"Dialogue: 1,{ass_time(0)},{ass_time(min(3.2, D))},Title,,0,0,0,,"
+                     f"{{\\fad(120,300)\\fscx80\\fscy80\\t(0,180,\\fscx100\\fscy100)}}{ass_clean(title)}")
+    # word-by-word captions, grouped into short punchy chunks
+    words = [(s - clip.start, e - clip.start, re.sub(r"[^\w'?!%$#-]", "", w).upper())
+             for s, e, w in clip.words]
+    words = [w for w in words if w[2]]
+    chunks, cur = [], []
+    for w in words:
+        if cur and (len(cur) >= words_per_line or w[0] - cur[-1][1] > 0.6 or w[1] - cur[0][0] > 1.8):
+            chunks.append(cur)
+            cur = []
+        cur.append(w)
+    if cur:
+        chunks.append(cur)
+    for ci, ch in enumerate(chunks):
+        next_start = chunks[ci + 1][0][0] if ci + 1 < len(chunks) else D
+        chunk_end = min(ch[-1][1] + 0.25, next_start, D)
+        for wi, (ws, we, _) in enumerate(ch):
+            ev_end = ch[wi + 1][0] if wi + 1 < len(ch) else chunk_end
+            if ev_end <= ws:
+                continue
+            parts = []
+            for k, (_, _, txt) in enumerate(ch):
+                parts.append(f"{{\\c{hl}}}{ass_clean(txt)}{{\\c&H00FFFFFF&}}" if k == wi else ass_clean(txt))
+            pop = "{\\fscx112\\fscy112\\t(0,90,\\fscx100\\fscy100)}" if wi == 0 else ""
+            lines.append(f"Dialogue: 0,{ass_time(ws)},{ass_time(ev_end)},Cap,,0,0,0,,{pop}{' '.join(parts)}")
+    if outro_text:
+        lines.append(f"Dialogue: 2,{ass_time(max(0, D - 2.5))},{ass_time(D)},Outro,,0,0,0,,"
+                     f"{{\\fad(200,0)}}{ass_clean(outro_text.upper())}")
+    return "\n".join(lines) + "\n"
+
+
+# ----------------------------------------------------------------------------- render
+def parse_facecam(spec: str, sw: int, sh: int):
+    vals = [float(v) for v in re.split(r"[:,x ]", spec) if v]
+    if len(vals) != 4:
+        sys.exit("--facecam must be x:y:w:h (pixels, or fractions 0-1 of the frame)")
+    if all(v <= 1.0 for v in vals):
+        vals = [vals[0] * sw, vals[1] * sh, vals[2] * sw, vals[3] * sh]
+    x, y, w, h = (int(v) // 2 * 2 for v in vals)
+    return x, y, w, h
+
+
+def video_filter(args, info, W, H, D, P):
+    sw, sh = info.get("width", 1920), info.get("height", 1080)
+    fps = args.fps
+    base = f"[0:v]setpts=PTS-STARTPTS,fps={fps},format=yuv420p"
+    if args.layout == "landscape":
+        g = f"{base},scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2[v0]"
+    elif args.layout == "crop":
+        g = f"{base},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}[v0]"
+    elif args.layout == "stack":
+        x, y, w, h = parse_facecam(args.facecam, sw, sh)
+        cam_h = int(H * 0.32) // 2 * 2
+        game_h = H - cam_h
+        g = (f"{base},split[a][b];"
+             f"[a]crop={w}:{h}:{x}:{y},scale={W}:{cam_h}:force_original_aspect_ratio=increase,crop={W}:{cam_h}[cam];"
+             f"[b]scale=-2:{game_h},crop={W}:{game_h}[game];[cam][game]vstack[v0]")
+    else:  # blur
+        g = (f"{base},split[a][b];"
+             f"[a]scale={W // 4}:{H // 4}:force_original_aspect_ratio=increase,crop={W // 4}:{H // 4},"
+             f"boxblur=10:2,scale={W}:{H},eq=brightness=-0.08[bg];"
+             f"[b]scale={W}:{H}:force_original_aspect_ratio=decrease[fg];"
+             f"[bg][fg]overlay=(W-w)/2:(H-h)/2[v0]")
+    chain = "[v0]"
+    if args.zoom and 0.5 < P < D - 0.5:
+        # quick punch-in on the peak moment
+        z = f"1+{args.zoom:.3f}*exp(-pow((in_time-{P:.2f})/0.45\\,2))"
+        g += (f";{chain}zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={W}x{H}:fps={fps}[vz]")
+        chain = "[vz]"
+    g += f";{chain}ass=subs.ass"
+    if args.progress_bar:
+        bh = max(6, H // 160)
+        g += f",drawbox=x=0:y=ih-{bh}:w='iw*t/{D:.3f}':h={bh}:color=0xFFD700@0.95:t=fill"
+    g += f",fade=t=in:st=0:d=0.25,fade=t=out:st={max(0, D - 0.45):.2f}:d=0.45[vout]"
+    return g
+
+
+def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Path, font: str):
+    D = clip.dur
+    vertical = args.layout != "landscape"
+    W, H = (1080, 1920) if vertical else (1920, 1080)
+    P = clip.peak - clip.start
+    cdir = workdir / f"clip{idx:02d}"
+    cdir.mkdir(exist_ok=True)
+
+    title = args.title if args.title else (make_title(clip, idx) if args.auto_title else "")
+    outro = args.outro or ""
+    (cdir / "subs.ass").write_text(
+        build_ass(clip, W, H, font, title, outro, vertical, args.caption_color), encoding="utf-8")
+
+    cmd = [FFMPEG, "-y", "-v", "error", "-stats", "-ss", f"{clip.start:.3f}", "-t", f"{D:.3f}",
+           "-i", os.path.abspath(src)]
+    n_in = 1
+    if info["has_audio"]:
+        game = "[0:a]"
+    else:
+        cmd += ["-f", "lavfi", "-t", f"{D:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
+        game = f"[{n_in}:a]"
+        n_in += 1
+
+    # voice lines: (file, start_time)
+    voices = []
+    if args.voiceover != "off":
+        rnd = random.Random(idx * 7 + 3)
+        text = rnd.choice(HOOK_LINES) if args.voiceover == "auto" else args.voiceover
+        v = tts(text, cdir / "hook", args.voice)
+        if v:
+            voices.append((v, 0.25))
+    if outro:
+        v = tts(outro, cdir / "outro", args.voice)
+        if v:
+            vd = probe(str(v))["duration"]
+            voices.append((v, max(0.5, D - vd - 0.4)))
+
+    music = None
+    if args.music:
+        mp = Path(args.music)
+        pool = [p for p in mp.iterdir() if p.suffix.lower() in (".mp3", ".wav", ".m4a", ".ogg", ".flac")] \
+            if mp.is_dir() else [mp]
+        if pool:
+            music = random.Random(idx).choice(sorted(pool)).resolve()
+
+    af = [f"{game}aresample=48000,aformat=channel_layouts=stereo,volume={args.game_volume}[g0]"]
+    g_label = "[g0]"
+    mix_inputs = []
+    if voices:
+        vlabels = []
+        for vi, (vp, vt) in enumerate(voices):
+            cmd += ["-i", str(vp)]
+            ms = int(vt * 1000)
+            af.append(f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo,volume={args.voice_volume},"
+                      f"adelay={ms}|{ms}[vo{vi}]")
+            vlabels.append(f"[vo{vi}]")
+            n_in += 1
+        af.append(f"{''.join(vlabels)}amix=inputs={len(vlabels)}:normalize=0,apad=whole_dur={D:.3f},"
+                  f"atrim=0:{D:.3f},asplit=3[vmix][vkey][vkey2]")
+        # duck the gameplay while the narrator speaks
+        af.append(f"{g_label}[vkey]sidechaincompress=threshold=0.02:ratio=8:attack=15:release=350:makeup=1[g1]")
+        g_label = "[g1]"
+        mix_inputs.append("[vmix]")
+    if music:
+        cmd += ["-stream_loop", "-1", "-i", str(music)]
+        af.append(f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:{D:.3f},"
+                  f"volume={args.music_volume},afade=t=in:d=1.0,afade=t=out:st={max(0, D - 1.5):.2f}:d=1.5[m0]")
+        n_in += 1
+        af.append(f"{g_label}asplit=2[gmix][gkey]")
+        key = "[gkey]"
+        if voices:
+            af.append("[gkey][vkey2]amix=inputs=2:normalize=0[key]")
+            key = "[key]"
+        # music automatically gets quieter when the game / streamer is loud
+        af.append(f"[m0]{key}sidechaincompress=threshold=0.04:ratio=5:attack=30:release=600[m1]")
+        mix_inputs = ["[gmix]"] + mix_inputs + ["[m1]"]
+    else:
+        mix_inputs = [g_label] + mix_inputs
+        if voices:
+            af = [a.replace("asplit=3[vmix][vkey][vkey2]", "asplit=2[vmix][vkey]") for a in af]
+    if len(mix_inputs) > 1:
+        af.append(f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:normalize=0[amixed]")
+        a_last = "[amixed]"
+    else:
+        a_last = mix_inputs[0]
+    af.append(f"{a_last}loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,"
+              f"afade=t=in:d=0.2,afade=t=out:st={max(0, D - 0.5):.2f}:d=0.5[aout]")
+
+    graph = video_filter(args, info, W, H, D, P) + ";" + ";".join(af)
+    (cdir / "graph.txt").write_text(graph, encoding="utf-8")
+    safe = re.sub(r"[^\w]+", "_", title.strip('"').lower()).strip("_")[:40] or "clip"
+    out = outdir / f"clip_{idx:02d}_{safe}.mp4"
+    venc = ["-c:v", args.encoder]
+    venc += ["-crf", str(args.crf), "-preset", args.preset] if args.encoder == "libx264" else ["-b:v", "8M"]
+    cmd += ["-filter_complex_script", "graph.txt", "-map", "[vout]", "-map", "[aout]",
+            *venc, "-pix_fmt", "yuv420p", "-r", str(args.fps),
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-t", f"{D:.3f}",
+            "-movflags", "+faststart", str(out.resolve())]
+    run(cmd, cwd=str(cdir))
+    # thumbnail at the peak
+    run([FFMPEG, "-y", "-v", "error", "-ss", f"{max(0, P):.2f}", "-i", str(out), "-frames:v", "1",
+         "-q:v", "2", str(out.with_suffix(".jpg"))])
+    return out, title
+
+
+# max video length per platform (seconds)
+PLATFORMS = {
+    "youtube": ("YouTube_Shorts", 180),
+    "insta": ("Instagram_Reels", 180),
+    "snap": ("Snapchat_Spotlight", 60),
+}
+
+
+def concat(clips: list[Path], out: Path, workdir: Path) -> Path:
+    lst = workdir / f"concat_{out.stem}.txt"
+    lst.write_text("".join(f"file '{p.resolve().as_posix()}'\n" for p in clips), encoding="utf-8")
+    run([FFMPEG, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(lst),
+         "-c", "copy", "-movflags", "+faststart", str(out)])
+    return out
+
+
+def build_finals(clips_out: list[Path], durs: list[float], platforms: list[str],
+                 outdir: Path, workdir: Path) -> list[Path]:
+    """One FINAL video per platform, split into parts if it is longer than the platform allows."""
+    finals = []
+    for key in platforms:
+        name, limit = PLATFORMS[key]
+        groups, cur, t = [], [], 0.0
+        for c, d in zip(clips_out, durs):
+            if d > limit:
+                log(f"  {c.name} is {d:.0f}s - too long for {name} ({limit}s), left out of that final")
+                continue
+            if cur and t + d > limit:
+                groups.append(cur)
+                cur, t = [], 0.0
+            cur.append(c)
+            t += d
+        if cur:
+            groups.append(cur)
+        for gi, g in enumerate(groups, 1):
+            suffix = f"_part{gi}" if len(groups) > 1 else ""
+            finals.append(concat(g, outdir / f"FINAL_{name}{suffix}.mp4", workdir))
+    return finals
+
+
+# ----------------------------------------------------------------------------- main
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="clipforge", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Turn long streams / gameplay into short, polished viral clips.",
+        epilog="examples:\n"
+               "  python clipforge.py stream.mp4\n"
+               "  python clipforge.py vod.mp4 -n 8 --length 45 --music ./music --outro 'Follow for more!'\n"
+               "  python clipforge.py vod.mp4 --layout stack --facecam 0.75:0:0.25:0.3\n"
+               "  python clipforge.py vod.mp4 --layout landscape --voiceover off")
+    ap.add_argument("input", help="video file or URL (URL needs yt-dlp)")
+    ap.add_argument("-o", "--out", default="clips_out", help="output folder (default: clips_out)")
+    ap.add_argument("-n", "--num", type=int, default=5, help="number of clips (default 5)")
+    ap.add_argument("--length", type=float, default=35, help="target clip length seconds (default 35)")
+    ap.add_argument("--min-len", type=float, default=15)
+    ap.add_argument("--max-len", type=float, default=60)
+    ap.add_argument("--layout", choices=["blur", "crop", "stack", "landscape"], default="blur",
+                    help="blur=9:16 with blurred fill (default), crop=9:16 centre crop, "
+                         "stack=facecam on top + gameplay below, landscape=16:9")
+    ap.add_argument("--facecam", help="facecam box x:y:w:h in px or 0-1 fractions (for --layout stack)")
+    ap.add_argument("--no-captions", action="store_true", help="skip Whisper transcription/captions")
+    ap.add_argument("--whisper-model", default="base", help="tiny|base|small|medium|large-v3 (default base)")
+    ap.add_argument("--language", default=None, help="force spoken language, e.g. en, hi, es")
+    ap.add_argument("--caption-color", default="yellow", choices=["yellow", "green", "red", "cyan", "pink"])
+    ap.add_argument("--font", default=None, help="caption font family (auto-detected)")
+    ap.add_argument("--title", default=None, help="fixed hook title for every clip")
+    ap.add_argument("--no-title", dest="auto_title", action="store_false", help="no hook title")
+    ap.add_argument("--voiceover", default="auto",
+                    help="'auto' = AI hook line, 'off', or your own text to speak at the start")
+    ap.add_argument("--voice", default="en-US-GuyNeural",
+                    help="edge-tts voice (e.g. en-US-AriaNeural, en-GB-RyanNeural, hi-IN-MadhurNeural)")
+    ap.add_argument("--outro", default=None, help="outro text spoken + shown at the end, e.g. 'Follow for more!'")
+    ap.add_argument("--music", default=None, help="background music file OR folder (random track per clip)")
+    ap.add_argument("--music-volume", type=float, default=0.18)
+    ap.add_argument("--voice-volume", type=float, default=1.6)
+    ap.add_argument("--game-volume", type=float, default=1.0)
+    ap.add_argument("--zoom", type=float, default=0.10, help="punch-in zoom amount at peak (0 = off)")
+    ap.add_argument("--no-progress-bar", dest="progress_bar", action="store_false")
+    ap.add_argument("--no-reel", dest="reel", action="store_false", help="don't build the FINAL videos")
+    ap.add_argument("--platform", choices=["all", "youtube", "insta", "snap"], default="all",
+                    help="which FINAL videos to make (default all: YouTube Shorts, Instagram Reels, Snapchat)")
+    ap.add_argument("--order", choices=["time", "score"], default="time", help="clip order in final reel")
+    ap.add_argument("--fast", action="store_true", help="faster scene analysis for very long VODs")
+    ap.add_argument("--fps", type=int, default=30)
+    ap.add_argument("--crf", type=int, default=20)
+    ap.add_argument("--preset", default="veryfast")
+    ap.add_argument("--encoder", default="libx264", help="libx264 | h264_nvenc | h264_qsv | h264_amf")
+    ap.add_argument("--keep-temp", action="store_true")
+    args = ap.parse_args(argv)
+
+    for exe in (FFMPEG, FFPROBE):
+        if not shutil.which(exe):
+            sys.exit(f"'{exe}' not found. Install ffmpeg and make sure it is on PATH.")
+    if args.layout == "stack" and not args.facecam:
+        sys.exit("--layout stack needs --facecam x:y:w:h")
+
+    outdir = Path(args.out)
+    outdir.mkdir(parents=True, exist_ok=True)
+    workdir = Path(tempfile.mkdtemp(prefix="clipforge_"))
+    try:
+        src = fetch_input(args.input, workdir)
+        info = probe(src)
+        if not info["has_video"]:
+            sys.exit("No video stream found.")
+        dur = info["duration"]
+        log(f"Input: {src}  ({fmt_time(dur)}, {info['width']}x{info['height']})")
+        args.length = min(args.length, dur)
+        args.min_len = min(args.min_len, args.length)
+        args.max_len = max(args.max_len, args.length)
+
+        # 1. analysis
+        log("Step 1/4  analysing audio + scenes ...")
+        if info["has_audio"]:
+            loud, bright = analyze_audio(src, dur)
+        else:
+            n = int(dur / HOP)
+            loud, bright = np.full(n, -60, np.float32), np.zeros(n, np.float32)
+        scenes = analyze_scenes(src, len(loud), args.fast)
+        score, silent = excitement_curve(loud, bright, scenes)
+
+        # 2. candidates
+        use_whisper = not args.no_captions
+        tr = None
+        if use_whisper:
+            try:
+                tr = Transcriber(args.whisper_model, args.language)
+            except ImportError:
+                log("faster-whisper not installed -> no captions (pip install faster-whisper)")
+            except Exception as e:
+                log(f"Whisper failed to load ({e}) -> no captions")
+        n_cand = args.num * 3 if tr else args.num
+        log(f"Step 2/4  finding the best moments ({n_cand} candidates) ...")
+        cands = pick_moments(score, dur, n_cand, args.length)
+        for c in cands:
+            snap_to_silence(c, silent, dur, args.min_len, args.max_len)
+
+        # 3. transcript re-ranking
+        if tr:
+            log("Step 3/4  transcribing candidates + hype-word ranking ...")
+            for i, c in enumerate(cands, 1):
+                print(f"\r[clipforge]   {i}/{len(cands)}", end="", flush=True)
+                enrich_with_transcript(c, tr, src, dur, args.min_len, args.max_len, workdir)
+            print()
+        else:
+            log("Step 3/4  (skipped transcription)")
+        cands.sort(key=lambda c: c.score, reverse=True)
+        final: list[Clip] = []
+        for c in cands:  # re-check overlap after boundary snapping
+            if not any(c.start < f.end and c.end > f.start for f in final):
+                final.append(c)
+            if len(final) >= args.num:
+                break
+        ranked = list(final)
+        if args.order == "time":
+            final.sort(key=lambda c: c.start)
+
+        # 4. render
+        font = pick_font(args.font)
+        log(f"Step 4/4  rendering {len(final)} clips (layout={args.layout}, font={font}) ...")
+        outputs, report = [], []
+        for i, c in enumerate(final, 1):
+            log(f"  clip {i}/{len(final)}: {fmt_time(c.start)} -> {fmt_time(c.end)} "
+                f"({c.dur:.0f}s, score {c.score:.2f}{', hype: ' + ', '.join(c.hype_hits) if c.hype_hits else ''})")
+            out, title = render_clip(args, src, info, c, i, outdir, workdir, font)
+            outputs.append(out)
+            report.append({"file": out.name, "thumbnail": out.with_suffix(".jpg").name, "title": title,
+                           "rank": ranked.index(c) + 1, "start": round(c.start, 2), "end": round(c.end, 2),
+                           "start_hms": fmt_time(c.start), "peak_hms": fmt_time(c.peak),
+                           "score": round(c.score, 3), "hype_words": c.hype_hits, "transcript": c.text})
+        if args.reel and outputs:
+            plats = list(PLATFORMS) if args.platform == "all" else [args.platform]
+            for f in build_finals(outputs, [c.dur for c in final], plats, outdir, workdir):
+                log(f"Final video: {f}")
+        (outdir / "clips.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        log(f"Done! {len(outputs)} clips in {outdir.resolve()}")
+    finally:
+        if args.keep_temp:
+            log(f"temp files kept in {workdir}")
+        else:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

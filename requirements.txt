@@ -1,0 +1,5 @@
+numpy>=1.24
+faster-whisper>=1.0   # captions + hype-word detection (optional but recommended)
+edge-tts>=6.1         # natural AI voiceover (needs internet; falls back to pyttsx3/espeak)
+pyttsx3>=2.90         # offline voiceover fallback
+yt-dlp                # optional: paste a Twitch/YouTube VOD URL instead of a file

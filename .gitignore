@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+clips_out/
+dist/
+build/
+*.spec
