@@ -25,7 +25,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("ClipForge - auto clipper")
-        self.geometry("760x640")
+        self.geometry("780x720")
         self.q = queue.Queue()
         self.after(100, self.poll)
         f = ttk.Frame(self, padding=12)
@@ -50,7 +50,10 @@ class App(tk.Tk):
             row += 1
 
         add("Video file or URL", "input", browse="file")
-        add("Output folder", "out", str(Path.home() / "ClipForge_output"), browse="dir")
+        add("Output folder (needs free space!)", "out", str(Path.home() / "ClipForge_output"), browse="dir")
+        add("Start time (optional, e.g. 1:00:00)", "start", "")
+        add("End time (optional, e.g. 2:00:00)", "end", "")
+        add("Download quality", "quality", "720", widget="combo", values=["480", "720", "1080", "best"])
         add("Number of clips", "num", "5")
         add("Clip length (sec)", "length", "35")
         add("Layout", "layout", "blur", widget="combo", values=["blur", "crop", "stack", "landscape"])
@@ -91,6 +94,11 @@ class App(tk.Tk):
                "--voiceover", v["voiceover"] or "off", "--voice", v["voice"],
                "--caption-color", v["caption_color"], "--whisper-model", v["whisper_model"],
                "--platform", v["platform"]]
+        if v["start"]:
+            cmd += ["--start", v["start"]]
+        if v["end"]:
+            cmd += ["--end", v["end"]]
+        cmd += ["--quality", v["quality"]]
         if v["layout"] == "stack":
             cmd += ["--facecam", v["facecam"]]
         if v["outro"]:

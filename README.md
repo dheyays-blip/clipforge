@@ -68,6 +68,8 @@ python clipforge.py "https://www.twitch.tv/videos/123456789" -n 8
 ### Useful options
 | Option | Meaning |
 |---|---|
+| `--start 1:00:00 --end 2:00:00` | only clip this part of the stream (downloads just that part - much faster and smaller) |
+| `--quality 720` | download quality for links: 480 / 720 (default) / 1080 / best |
 | `-n 8` | number of clips |
 | `--length 35` / `--min-len` / `--max-len` | clip length in seconds |
 | `--layout blur\|crop\|stack\|landscape` | output format |
@@ -84,6 +86,11 @@ python clipforge.py "https://www.twitch.tv/videos/123456789" -n 8
 | `--fast` | faster analysis for very long (5h+) VODs |
 | `--platform all\|youtube\|insta\|snap` | which FINAL videos to make |
 | `--order score` | final reel ordered best-first instead of chronological |
+
+## Disk space
+Temporary files go inside your **output folder**, so pick an output folder on a drive with free space
+(a pendrive formatted NTFS/exFAT works too). ClipForge checks free space before downloading and always
+deletes its temporary files afterwards. Rough download sizes at 720p: **~1.8 GB per hour** of stream.
 
 ## Tips
 - Put a few royalty-free tracks in a `music` folder and pass `--music music`.

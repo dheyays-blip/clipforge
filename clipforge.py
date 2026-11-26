@@ -114,23 +114,103 @@ def smooth(x: np.ndarray, sigma_s: float) -> np.ndarray:
     return np.convolve(np.pad(x, r, mode="edge"), k, mode="valid")
 
 
-def fetch_input(src: str, workdir: Path) -> str:
+def parse_time(t) -> float | None:
+    """'1:02:03', '62:03', '3723' or '' -> seconds."""
+    if t is None or str(t).strip() == "":
+        return None
+    parts = [float(x) for x in str(t).strip().split(":")]
+    sec = 0.0
+    for x in parts:
+        sec = sec * 60 + x
+    return sec
+
+
+def ensure_space(folder: Path, need_bytes: float, what: str):
+    free = shutil.disk_usage(folder).free
+    gb = lambda b: f"{b / 1e9:.1f} GB"
+    log(f"  {what}: needs about {gb(need_bytes)}, free on that drive: {gb(free)}")
+    if free < need_bytes:
+        sys.exit(f"Not enough disk space: {what} needs about {gb(need_bytes)} but only {gb(free)} is free "
+                 f"on the drive of '{folder}'. Pick an output folder on a drive with more space, "
+                 f"use Start/End time to clip a shorter part, or choose a lower quality.")
+
+
+# rough download sizes per hour of video (bytes) incl. audio
+MB_PER_HOUR = {"480": 900e6, "720": 1.8e9, "1080": 3.6e9, "best": 7e9}
+
+
+def fetch_input(src: str, workdir: Path, start=None, end=None, quality="720") -> tuple[str, float]:
+    """Returns (path, offset) where offset = seconds into the original video the file starts at."""
+    offset = start or 0.0
     if re.match(r"^https?://", src):
-        log("Downloading video ...")
         try:
             import yt_dlp
         except ImportError:
             sys.exit("Input is a URL but yt-dlp is not installed (pip install yt-dlp).")
-        opts = {"format": "bv*[height<=1080]+ba/b", "merge_output_format": "mp4",
+        fmt = "bv*+ba/b" if quality == "best" else f"bv*[height<={quality}]+ba/b[height<={quality}]/b"
+        opts = {"format": fmt, "merge_output_format": "mp4",
                 "outtmpl": str(workdir / "source.%(ext)s"), "quiet": True, "noprogress": True}
         if os.path.isabs(FFMPEG):
             opts["ffmpeg_location"] = str(Path(FFMPEG).parent)
+        log("Checking video ...")
+        with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+            meta = ydl.extract_info(src, download=False)
+        total = float(meta.get("duration") or 0)
+        if total:
+            log(f"  '{meta.get('title', '')}' - {fmt_time(total)} long")
+        if end is None or (total and end > total):
+            end = total or None
+        if start is not None and end is not None and end <= start:
+            sys.exit("End time must be after Start time.")
+        length = (end or total or 3600) - (start or 0)
+        ensure_space(workdir, MB_PER_HOUR.get(quality, 3.6e9) * length / 3600 * 1.3 + 1e9,
+                     f"Downloading {fmt_time(length)} at {quality}p")
+        if start is not None or (end is not None and total and end < total):
+            from yt_dlp.utils import download_range_func
+            opts["download_ranges"] = download_range_func(None, [(start or 0, end if end else float("inf"))])
+            log(f"Downloading only {fmt_time(start or 0)} -> {fmt_time(end)} ...")
+        else:
+            log("Downloading video (this is the slow part) ...")
         with yt_dlp.YoutubeDL(opts) as ydl:
             ydl.download([src])
-        return str(next(workdir.glob("source.*")))
+        files = [f for f in workdir.glob("source.*") if not f.name.endswith((".part", ".ytdl"))]
+        if not files:
+            sys.exit("Download failed - no video file was produced.")
+        return str(files[0]), offset
     if not os.path.exists(src):
         sys.exit(f"Input not found: {src}")
-    return src
+    if start is None and end is None:
+        return src, 0.0
+    # cut the wanted part out of a local file (fast, no re-encode)
+    total = probe(src)["duration"]
+    end = min(end, total) if end else total
+    if end <= (start or 0):
+        sys.exit("End time must be after Start time.")
+    ensure_space(workdir, os.path.getsize(src) * (end - (start or 0)) / max(total, 1) * 1.2 + 2e8,
+                 "Cutting the selected part")
+    log(f"Using only {fmt_time(start or 0)} -> {fmt_time(end)} of the video ...")
+    out = workdir / "section.mkv"
+    run([FFMPEG, "-y", "-v", "error", "-ss", f"{start or 0:.3f}", "-to", f"{end:.3f}", "-i", src,
+         "-map", "0:v:0", "-map", "0:a?", "-c", "copy", str(out)])
+    return str(out), offset
+
+
+def remove_dir(d: Path):
+    """Delete a folder; retry because Windows keeps files locked for a moment after a process exits."""
+    import time
+    for _ in range(10):
+        shutil.rmtree(d, ignore_errors=True)
+        if not d.exists():
+            return True
+        time.sleep(1)
+    return False
+
+
+def clean_leftovers(base: Path):
+    """Remove temp folders left behind by earlier runs that crashed."""
+    for d in list(base.glob("clipforge_*")) + list(Path(tempfile.gettempdir()).glob("clipforge_*")):
+        if d.is_dir():
+            remove_dir(d)
 
 
 # ----------------------------------------------------------------------------- analysis
@@ -691,6 +771,10 @@ def main(argv=None):
     ap.add_argument("--preset", default="veryfast")
     ap.add_argument("--encoder", default="libx264", help="libx264 | h264_nvenc | h264_qsv | h264_amf")
     ap.add_argument("--keep-temp", action="store_true")
+    ap.add_argument("--start", default=None, help="only use the video from this time, e.g. 1:30:00")
+    ap.add_argument("--end", default=None, help="only use the video up to this time, e.g. 2:30:00")
+    ap.add_argument("--quality", choices=["480", "720", "1080", "best"], default="720",
+                    help="download quality for URLs (default 720 - smaller and faster)")
     args = ap.parse_args(argv)
 
     for exe in (FFMPEG, FFPROBE):
@@ -701,9 +785,13 @@ def main(argv=None):
 
     outdir = Path(args.out)
     outdir.mkdir(parents=True, exist_ok=True)
-    workdir = Path(tempfile.mkdtemp(prefix="clipforge_"))
+    temp_base = outdir / ".clipforge_temp"
+    temp_base.mkdir(exist_ok=True)
+    clean_leftovers(temp_base)
+    workdir = Path(tempfile.mkdtemp(prefix="clipforge_", dir=temp_base))
     try:
-        src = fetch_input(args.input, workdir)
+        start_s, end_s = parse_time(args.start), parse_time(args.end)
+        src, offset = fetch_input(args.input, workdir, start_s, end_s, args.quality)
         info = probe(src)
         if not info["has_video"]:
             sys.exit("No video stream found.")
@@ -764,13 +852,13 @@ def main(argv=None):
         log(f"Step 4/4  rendering {len(final)} clips (layout={args.layout}, font={font}) ...")
         outputs, report = [], []
         for i, c in enumerate(final, 1):
-            log(f"  clip {i}/{len(final)}: {fmt_time(c.start)} -> {fmt_time(c.end)} "
+            log(f"  clip {i}/{len(final)}: {fmt_time(c.start + offset)} -> {fmt_time(c.end + offset)} "
                 f"({c.dur:.0f}s, score {c.score:.2f}{', hype: ' + ', '.join(c.hype_hits) if c.hype_hits else ''})")
             out, title = render_clip(args, src, info, c, i, outdir, workdir, font)
             outputs.append(out)
             report.append({"file": out.name, "thumbnail": out.with_suffix(".jpg").name, "title": title,
-                           "rank": ranked.index(c) + 1, "start": round(c.start, 2), "end": round(c.end, 2),
-                           "start_hms": fmt_time(c.start), "peak_hms": fmt_time(c.peak),
+                           "rank": ranked.index(c) + 1, "start": round(c.start + offset, 2), "end": round(c.end + offset, 2),
+                           "start_hms": fmt_time(c.start + offset), "peak_hms": fmt_time(c.peak + offset),
                            "score": round(c.score, 3), "hype_words": c.hype_hits, "transcript": c.text})
         if args.reel and outputs:
             plats = list(PLATFORMS) if args.platform == "all" else [args.platform]
@@ -782,7 +870,12 @@ def main(argv=None):
         if args.keep_temp:
             log(f"temp files kept in {workdir}")
         else:
-            shutil.rmtree(workdir, ignore_errors=True)
+            if not remove_dir(workdir):
+                log(f"Could not delete temp folder {workdir} - it will be cleaned next run")
+            try:
+                temp_base.rmdir()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":
