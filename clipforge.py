@@ -663,7 +663,7 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
     if voices:
         vlabels = []
         for vi, (vp, vt) in enumerate(voices):
-            cmd += ["-i", str(vp)]
+            cmd += ["-i", str(Path(vp).resolve())]
             ms = int(vt * 1000)
             af.append(f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo,volume={args.voice_volume},"
                       f"adelay={ms}|{ms}[vo{vi}]")
@@ -881,7 +881,7 @@ def main(argv=None):
     if args.layout == "stack" and not args.facecam:
         sys.exit("--layout stack needs --facecam x:y:w:h")
 
-    outdir = Path(args.out)
+    outdir = Path(args.out).resolve()
     outdir.mkdir(parents=True, exist_ok=True)
     temp_base = outdir / ".clipforge_temp"
     temp_base.mkdir(exist_ok=True)
