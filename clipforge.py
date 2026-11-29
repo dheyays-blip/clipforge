@@ -34,6 +34,15 @@ from pathlib import Path
 
 import numpy as np
 
+# keep the log readable: hide harmless Hugging Face download warnings (symlinks, no token, progress bars)
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+os.environ.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+os.environ.setdefault("HF_HUB_VERBOSITY", "error")
+import logging  # noqa: E402
+import warnings  # noqa: E402
+warnings.filterwarnings("ignore", module="huggingface_hub")
+logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
+
 
 def _bundled(name: str) -> str:
     """Use ffmpeg.exe/ffprobe.exe shipped next to ClipForge.exe when running as the packaged app."""
@@ -294,7 +303,7 @@ def smart_scan(args, tr, src: str, workdir: Path, start=None, end=None) -> list[
     dur = probe(audio)["duration"]
     loud, bright = analyze_audio(audio, dur)
     score, silent = excitement_curve(loud, bright, None)
-    n_cand = args.num * 3 if tr else args.num
+    n_cand = args.num * 4 if tr else args.num
     cands = pick_moments(score, dur, n_cand, args.length, gap=20.0)
     if tr:
         log(f"  checking what was said in the top {len(cands)} moments ...")
@@ -401,7 +410,8 @@ def excitement_curve(loud, bright, scenes):
     zs = np.clip(robust_z(smooth(spike, 1.0)), -3, 6)
     zb = np.clip(robust_z(smooth(bright, 1.0)), -3, 6)
     zc = np.clip(robust_z(smooth(scenes[:n], 2.0)), -3, 6) if scenes is not None else 0
-    score = 0.45 * zl + 0.35 * zs + 0.10 * zb + 0.10 * zc
+    # sudden jumps (reactions, screams, crashes) matter more than steady loud game music / cutscenes
+    score = 0.30 * zl + 0.50 * zs + 0.10 * zb + 0.10 * zc
     silent = loud < np.percentile(loud, 25)
     return smooth(score, 1.5), silent
 
@@ -468,7 +478,8 @@ class Transcriber:
                 device, ctype = "cuda", "float16"
         except Exception:
             pass
-        log(f"Loading Whisper '{model_name}' on {device} ...")
+        log(f"Loading Whisper '{model_name}' on {device} (first time: downloads the model, can take a few "
+            f"minutes with no progress shown) ...")
         self.model = WhisperModel(model_name, device=device, compute_type=ctype)
         self.language = language
 
@@ -514,7 +525,10 @@ def enrich_with_transcript(clip: Clip, tr: Transcriber, src, duration, min_len, 
     hs, hits = hype_score(clip.text)
     wps = len(clip.words) / max(clip.dur, 1)
     clip.hype_hits = hits
-    clip.score += 0.5 * min(hs, 6) + 0.15 * min(wps, 4)
+    clip.score += 0.6 * min(hs, 6) + 0.25 * min(wps, 4)
+    # almost nobody talking = usually game music, credits or a cutscene, not a streamer moment
+    if wps < 0.7:
+        clip.score -= 1.5
 
 
 SWEARS = ["motherfucker", "motherfucking", "fucking", "fucked", "fucker", "fuck", "shit", "bullshit",

@@ -79,7 +79,8 @@ class App(tk.Tk):
 
         header("1. What to clip")
         add("Video type", "mode", "Auto (picks for you)", widget="combo",
-            values=["Auto (picks for you)", "YouTube video (short, 5-45 min)", "Twitch / Kick stream (long, hours)"])
+            values=["Auto (picks for you)", "Short video (5-45 min, e.g. YouTube)",
+                    "Long video / stream (hours - Twitch, Kick or long YouTube)"])
         ttk.Label(f, foreground="#666", text="YouTube = downloads the whole video and scans it. "
                   "Twitch = Smart scan: listens to the audio of the whole stream first (~70 MB/hour), then downloads "
                   "video only around the best moments. With timestamps, only those moments are downloaded.",
@@ -102,7 +103,8 @@ class App(tk.Tk):
 
         header("3. Style")
         add("Clip length (sec)", "length", "20")
-        add("Layout", "layout", "crop", widget="combo", values=["blur", "crop", "stack", "landscape"])
+        add("Layout", "layout", "crop", widget="combo",
+            values=["crop", "stack", "blur", "landscape (wide - NOT for Shorts/Reels/Snap)"])
         add("Facecam box (stack only) x:y:w:h", "facecam", "0.75:0:0.25:0.3")
         add("Caption colour", "caption_color", "yellow", widget="combo",
             values=["yellow", "green", "red", "cyan", "pink"])
@@ -179,13 +181,14 @@ class App(tk.Tk):
             return
         self.save_settings()
         cmd = [v["input"], "-o", v["out"],
-               "-n", v["num"], "--length", v["length"], "--layout", v["layout"],
+               "-n", v["num"], "--length", v["length"], "--layout", v["layout"].split()[0],
                "--voiceover", v["voiceover"] or "off", "--voice", v["voice"],
                "--caption-color", v["caption_color"], "--whisper-model", v["whisper_model"],
                "--platform", v["platform"]]
         cmd += ["--commentary", v["commentary"] or "off"]
         mode = v.get("mode", "")
-        cmd += ["--mode", "youtube" if mode.startswith("YouTube") else "twitch" if mode.startswith("Twitch") else "auto"]
+        cmd += ["--mode", "youtube" if mode.startswith(("Short", "YouTube")) else
+                "twitch" if mode.startswith(("Long", "Twitch")) else "auto"]
         if v["moments"]:
             cmd += ["--moments", v["moments"]]
         if v["start"]:
@@ -193,7 +196,7 @@ class App(tk.Tk):
         if v["end"]:
             cmd += ["--end", v["end"]]
         cmd += ["--quality", v["quality"]]
-        if v["layout"] == "stack":
+        if v["layout"].startswith("stack"):
             cmd += ["--facecam", v["facecam"]]
         if v["outro"]:
             cmd += ["--outro", v["outro"]]
