@@ -46,7 +46,7 @@ jobs:
           python clipforge.py ci_test.mp4 -m "0:50" --whisper-model tiny --voiceover auto --outro "Follow for more!" --music ci_music.mp3 --preset ultrafast -o ci_out1
           if ($LASTEXITCODE -ne 0) { throw "moment mode failed" }
           # scan mode with stack layout -> several clips + platform finals
-          python clipforge.py ci_test.mp4 --start 0:20 --end 2:40 -n 2 --length 20 --no-captions --voiceover off --layout stack --facecam 0.7:0:0.3:0.3 --preset ultrafast -o ci_out2
+          python clipforge.py ci_test.mp4 --start 0:20 --end 2:40 -n 2 --length 20 --no-captions --voiceover off --layout stack --facecam 0:0.30:0.12:0.23 --music hype --preset ultrafast -o ci_out2
           if ($LASTEXITCODE -ne 0) { throw "scan mode failed" }
           $c1 = @(Get-ChildItem ci_out1 -Filter "clip_*.mp4").Count
           $c2 = @(Get-ChildItem ci_out2 -Filter "clip_*.mp4").Count
@@ -61,7 +61,7 @@ jobs:
           --collect-all faster_whisper --collect-all ctranslate2 --collect-all onnxruntime
           --collect-all tokenizers --collect-all edge_tts --collect-all yt_dlp
           --collect-data certifi
-          --hidden-import pyttsx3.drivers --hidden-import pyttsx3.drivers.sapi5
+          --hidden-import pyttsx3.drivers --hidden-import pyttsx3.drivers.sapi5 --hidden-import beats
           --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;."
           clipforge_gui.py
 

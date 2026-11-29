@@ -25,7 +25,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("ClipForge - auto clipper")
-        self.geometry("820x860")
+        self.geometry("840x920")
         self.q = queue.Queue()
         self.after(100, self.poll)
         f = ttk.Frame(self, padding=12)
@@ -39,8 +39,9 @@ class App(tk.Tk):
             ttk.Label(f, text=label).grid(row=row, column=0, sticky="w", pady=3)
             v = tk.StringVar(value=default)
             self.vars[key] = v
-            if widget == "combo":
-                ttk.Combobox(f, textvariable=v, values=values, state="readonly").grid(
+            if widget in ("combo", "editcombo"):
+                ttk.Combobox(f, textvariable=v, values=values,
+                             state="readonly" if widget == "combo" else "normal").grid(
                     row=row, column=1, sticky="ew")
             else:
                 ttk.Entry(f, textvariable=v).grid(row=row, column=1, sticky="ew")
@@ -72,8 +73,8 @@ class App(tk.Tk):
         add("Download quality", "quality", "720", widget="combo", values=["480", "720", "1080", "best"])
 
         header("3. Style")
-        add("Clip length (sec)", "length", "30")
-        add("Layout", "layout", "blur", widget="combo", values=["blur", "crop", "stack", "landscape"])
+        add("Clip length (sec)", "length", "20")
+        add("Layout", "layout", "crop", widget="combo", values=["blur", "crop", "stack", "landscape"])
         add("Facecam box (stack only) x:y:w:h", "facecam", "0.75:0:0.25:0.3")
         add("Caption colour", "caption_color", "yellow", widget="combo",
             values=["yellow", "green", "red", "cyan", "pink"])
@@ -82,11 +83,20 @@ class App(tk.Tk):
             values=["en-US-GuyNeural", "en-US-AriaNeural", "en-US-ChristopherNeural",
                     "en-GB-RyanNeural", "en-IN-PrabhatNeural", "hi-IN-MadhurNeural", "es-ES-AlvaroNeural"])
         add("Outro text (optional)", "outro", "Follow for more!")
-        add("Background music (file/folder)", "music", "", browse="dir")
+        add("Background music (pick or Browse)", "music", "hype", browse="dir", widget="editcombo",
+            values=["hype", "chill", "suspense", "auto", "none"])
+        ttk.Label(f, foreground="#666", text="hype / chill / suspense = built-in copyright-free beats that "
+                  "get quieter when the streamer talks. Or Browse to a folder of your own music.",
+                  wraplength=560).grid(row=row, column=1, columnspan=2, sticky="w")
+        row += 1
         add("Caption accuracy (Whisper)", "whisper_model", "base", widget="combo",
             values=["tiny", "base", "small", "medium"])
         self.captions = tk.BooleanVar(value=True)
         ttk.Checkbutton(f, text="Captions (Whisper)", variable=self.captions).grid(row=row, column=1, sticky="w")
+        row += 1
+        self.censor = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f, text="Hide swear words in captions (F**K) - safer for YouTube",
+                        variable=self.censor).grid(row=row, column=1, sticky="w")
         row += 1
         self.btn = ttk.Button(f, text="Make clips", command=self.start)
         self.btn.grid(row=row, column=0, columnspan=3, pady=8, sticky="ew")
@@ -96,7 +106,7 @@ class App(tk.Tk):
         f.rowconfigure(row, weight=1)
         self.load_settings()
 
-    SETTINGS = Path.home() / ".clipforge_settings.json"
+    SETTINGS = Path.home() / ".clipforge_settings_v2.json"
 
     def load_settings(self):
         try:
@@ -142,8 +152,10 @@ class App(tk.Tk):
             cmd += ["--facecam", v["facecam"]]
         if v["outro"]:
             cmd += ["--outro", v["outro"]]
-        if v["music"]:
+        if v["music"] and v["music"].lower() != "none":
             cmd += ["--music", v["music"]]
+        if not self.censor.get():
+            cmd += ["--no-censor"]
         if not self.captions.get():
             cmd += ["--no-captions"]
         self.btn.config(state="disabled")

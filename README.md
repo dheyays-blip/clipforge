@@ -85,7 +85,9 @@ python clipforge.py "https://www.twitch.tv/videos/123456789" -n 8
 | `-n 8` | number of clips |
 | `--length 35` / `--min-len` / `--max-len` | clip length in seconds |
 | `--layout blur\|crop\|stack\|landscape` | output format |
-| `--music file_or_folder` | background music (random track per clip from a folder) |
+| `--music hype\|chill\|suspense\|auto` | built-in copyright-free beats (made by ClipForge itself), auto-ducked under the streamer |
+| `--music file_or_folder` | or your own music (random track per clip from a folder) |
+| `--no-censor` | show swear words in captions (default hides them: `F**K`) |
 | `--voiceover auto\|off\|"your text"` | voiceover hook |
 | `--voice` | any edge-tts voice, e.g. `en-US-AriaNeural`, `hi-IN-MadhurNeural` |
 | `--outro "Follow for more!"` | spoken + on-screen outro |

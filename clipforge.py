@@ -430,6 +430,23 @@ def enrich_with_transcript(clip: Clip, tr: Transcriber, src, duration, min_len, 
     clip.score += 0.5 * min(hs, 6) + 0.15 * min(wps, 4)
 
 
+SWEARS = ["motherfucker", "motherfucking", "fucking", "fucked", "fucker", "fuck", "shit", "bullshit",
+          "bitch", "bitches", "asshole", "dick", "pussy", "cunt", "bastard", "nigga", "niggas", "nigger",
+          "damn", "goddamn", "whore", "slut"]
+
+
+def censor(text: str) -> str:
+    """'WHAT THE FUCK' -> 'WHAT THE F**K' (keeps first + last letter)."""
+    def rep(m):
+        w = m.group(0)
+        return w if len(w) <= 2 else w[0] + "*" * (len(w) - 2) + w[-1]
+    pat = r"(?i)\b(" + "|".join(sorted(SWEARS, key=len, reverse=True)) + r")\b"
+    out = re.sub(pat, rep, text)
+    # also catch swears glued to other letters, e.g. 'FUCKIN'
+    return re.sub(r"(?i)fuck|shit|bitch|nigg", lambda m: m.group(0)[0] + "*" * (len(m.group(0)) - 1), out) \
+        if re.search(r"(?i)fuck|shit|bitch|nigg", out) else out
+
+
 def make_title(clip: Clip, idx: int) -> str:
     # prefer a short, hype-y line the streamer actually said
     best, best_s = None, 0.0
@@ -510,7 +527,8 @@ def ass_clean(s: str) -> str:
     return s.replace("\\", "").replace("{", "(").replace("}", ")").replace("\n", " ")
 
 
-def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, words_per_line=3):
+def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, words_per_line=3,
+              clean=True):
     D = clip.dur
     cs = int(H * (0.052 if vertical else 0.07))
     ts = int(H * (0.040 if vertical else 0.06))
@@ -540,6 +558,9 @@ def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, wo
     words = [(s - clip.start, e - clip.start, re.sub(r"[^\w'?!%$#-]", "", w).upper())
              for s, e, w in clip.words]
     words = [w for w in words if w[2]]
+    if clean:
+        words = [(a, b, censor(t)) for a, b, t in words]
+        title = censor(title) if title else title
     chunks, cur = [], []
     for w in words:
         if cur and (len(cur) >= words_per_line or w[0] - cur[-1][1] > 0.6 or w[1] - cur[0][0] > 1.8):
@@ -587,10 +608,15 @@ def video_filter(args, info, W, H, D, P):
         g = f"{base},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}[v0]"
     elif args.layout == "stack":
         x, y, w, h = parse_facecam(args.facecam, sw, sh)
-        cam_h = int(H * 0.32) // 2 * 2
+        cam_h = int(H * 0.36) // 2 * 2
         game_h = H - cam_h
         g = (f"{base},split[a][b];"
-             f"[a]crop={w}:{h}:{x}:{y},scale={W}:{cam_h}:force_original_aspect_ratio=increase,crop={W}:{cam_h}[cam];"
+             f"[a]crop={w}:{h}:{x}:{y},split[c1][c2];"
+             f"[c1]scale={W // 4}:{cam_h // 4}:force_original_aspect_ratio=increase,crop={W // 4}:{cam_h // 4},"
+             f"boxblur=8:2,scale={W}:{cam_h},eq=brightness=-0.1[cbg];"
+             f"[c2]scale={W}:{cam_h}:force_original_aspect_ratio=decrease:flags=lanczos,"
+             f"unsharp=5:5:0.8[cfg];"
+             f"[cbg][cfg]overlay=(W-w)/2:(H-h)/2[cam];"
              f"[b]scale=-2:{game_h},crop={W}:{game_h}[game];[cam][game]vstack[v0]")
     else:  # blur
         g = (f"{base},split[a][b];"
@@ -625,7 +651,10 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
     title = args.title if args.title else (make_title(clip, idx) if args.auto_title else "")
     outro = args.outro or ""
     (cdir / "subs.ass").write_text(
-        build_ass(clip, W, H, font, title, outro, vertical, args.caption_color), encoding="utf-8")
+        build_ass(clip, W, H, font, title, outro, vertical, args.caption_color, clean=args.censor),
+        encoding="utf-8")
+    if args.censor and title:
+        title = censor(title)
 
     cmd = [FFMPEG, "-y", "-v", "error", "-stats", "-ss", f"{clip.start:.3f}", "-t", f"{D:.3f}",
            "-i", os.path.abspath(src)]
@@ -652,7 +681,14 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
             voices.append((v, max(0.5, D - vd - 0.4)))
 
     music = None
-    if args.music:
+    style = (args.music or "").strip().lower().replace("built-in:", "").replace("builtin:", "").strip()
+    if style in ("hype", "chill", "suspense", "auto"):
+        import beats
+        if style == "auto":
+            style = "suspense" if clip.score < 1.5 else "hype"
+        music = beats.make_beat(style, min(D + 2, 120), cdir / f"beat_{style}", seed=idx).resolve()
+        log(f"  background music: built-in '{style}' beat")
+    elif args.music:
         mp = Path(args.music)
         pool = [p for p in mp.iterdir() if p.suffix.lower() in (".mp3", ".wav", ".m4a", ".ogg", ".flac")] \
             if mp.is_dir() else [mp]
@@ -850,7 +886,11 @@ def main(argv=None):
     ap.add_argument("--voice", default="en-US-GuyNeural",
                     help="edge-tts voice (e.g. en-US-AriaNeural, en-GB-RyanNeural, hi-IN-MadhurNeural)")
     ap.add_argument("--outro", default=None, help="outro text spoken + shown at the end, e.g. 'Follow for more!'")
-    ap.add_argument("--music", default=None, help="background music file OR folder (random track per clip)")
+    ap.add_argument("--music", default=None,
+                    help="background music: hype | chill | suspense | auto (built-in, copyright-free beats) "
+                         "OR a music file / folder of your own (random track per clip)")
+    ap.add_argument("--no-censor", dest="censor", action="store_false",
+                    help="show swear words in captions uncensored (default: F**K style)")
     ap.add_argument("--music-volume", type=float, default=0.18)
     ap.add_argument("--voice-volume", type=float, default=1.6)
     ap.add_argument("--game-volume", type=float, default=1.0)

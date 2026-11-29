@@ -1,0 +1,178 @@
+"""Built-in royalty-free background beats, synthesised from scratch (no samples, no copyright).
+
+Styles: hype (trap, 140 bpm), chill (lo-fi, 85 bpm), suspense (dark pulse, 100 bpm).
+"""
+from __future__ import annotations
+
+import wave
+from pathlib import Path
+
+import numpy as np
+
+SR = 44100
+STYLES = ("hype", "chill", "suspense")
+
+# A-minor loop: Am - F - C - G  (root in bass octave + chord tones)
+PROGRESSIONS = [
+    [(55.00, [220.00, 261.63, 329.63]), (43.65, [174.61, 220.00, 261.63]),
+     (65.41, [261.63, 329.63, 392.00]), (49.00, [196.00, 246.94, 293.66])],
+    # Am - Dm - F - E  (more tension)
+    [(55.00, [220.00, 261.63, 329.63]), (73.42, [293.66, 349.23, 440.00]),
+     (43.65, [174.61, 220.00, 261.63]), (41.20, [164.81, 207.65, 246.94])],
+    # Am - G - F - G
+    [(55.00, [220.00, 261.63, 329.63]), (49.00, [196.00, 246.94, 293.66]),
+     (43.65, [174.61, 220.00, 261.63]), (49.00, [196.00, 246.94, 293.66])],
+]
+
+
+def _t(sec: float) -> np.ndarray:
+    return np.arange(int(sec * SR)) / SR
+
+
+def _decay(sec: float, tau: float) -> np.ndarray:
+    return np.exp(-_t(sec) / tau)
+
+
+def kick(gain=1.0):
+    t = _t(0.45)
+    f = 45 + 110 * np.exp(-t / 0.035)
+    return gain * np.sin(2 * np.pi * np.cumsum(f) / SR) * np.exp(-t / 0.16)
+
+
+def snare(rng, gain=0.6):
+    n = rng.standard_normal(int(0.22 * SR))
+    n = np.diff(n, prepend=0) * 0.5
+    tone = np.sin(2 * np.pi * 190 * _t(0.22)) * 0.5
+    return gain * (n + tone) * _decay(0.22, 0.06)
+
+
+def clap(rng, gain=0.5):
+    out = np.zeros(int(0.25 * SR))
+    for off in (0.0, 0.011, 0.022):
+        b = np.diff(rng.standard_normal(int(0.2 * SR)), prepend=0) * _decay(0.2, 0.05)
+        i = int(off * SR)
+        out[i:i + len(b)] += b[:len(out) - i]
+    return gain * out * 0.5
+
+
+def hat(rng, gain=0.18, length=0.05):
+    n = np.diff(np.diff(rng.standard_normal(int(length * SR)), prepend=0), prepend=0)
+    return gain * n * 0.3 * _decay(length, length / 4)
+
+
+def bass808(freq, dur, gain=0.8):
+    t = _t(dur)
+    f = freq * (1 + 0.5 * np.exp(-t / 0.02))
+    s = np.sin(2 * np.pi * np.cumsum(f) / SR)
+    env = np.minimum(1, t / 0.005) * np.exp(-t / max(0.25, dur * 0.6))
+    return gain * np.tanh(2.0 * s) * env
+
+
+def pad(freqs, dur, gain=0.12, harmonics=4):
+    t = _t(dur)
+    s = np.zeros_like(t)
+    for f in freqs:
+        for h in range(1, harmonics + 1):
+            detune = 1 + 0.002 * np.sin(2 * np.pi * 0.3 * t + h)
+            s += np.sin(2 * np.pi * f * h * detune * t) / (h * h)
+    att, rel = min(0.4, dur / 3), min(0.6, dur / 3)
+    env = np.minimum(1, t / att) * np.minimum(1, (dur - t) / rel)
+    return gain * s / len(freqs) * env
+
+
+def epiano(freqs, dur, gain=0.16):
+    t = _t(dur)
+    s = sum(np.sin(2 * np.pi * f * t) + 0.3 * np.sin(4 * np.pi * f * t) for f in freqs) / len(freqs)
+    trem = 1 + 0.15 * np.sin(2 * np.pi * 4.5 * t)
+    return gain * s * trem * np.exp(-t / 1.2) * np.minimum(1, t / 0.01)
+
+
+def _place(buf, sig, at, pan=0.0):
+    i = int(at * SR)
+    if i >= buf.shape[1]:
+        return
+    sig = sig[:buf.shape[1] - i]
+    buf[0, i:i + len(sig)] += sig * (1 - max(0.0, pan))
+    buf[1, i:i + len(sig)] += sig * (1 + min(0.0, pan))
+
+
+def make_beat(style: str, seconds: float, out: Path, seed: int = 0) -> Path:
+    style = style if style in STYLES else "hype"
+    rng = np.random.default_rng(seed)
+    prog = PROGRESSIONS[seed % len(PROGRESSIONS)]
+    bpm = {"hype": 140, "chill": 85, "suspense": 100}[style]
+    beat = 60 / bpm
+    bar = 4 * beat
+    bars = int(np.ceil(seconds / bar)) + 1
+    buf = np.zeros((2, int((bars * bar + 2) * SR)))
+
+    for b in range(bars):
+        t0 = b * bar
+        root, chord = prog[b % 4]
+        if style == "hype":
+            for k in (0, 1.5, 2.75) if b % 2 == 0 else (0, 1.5, 2.5, 3.25):
+                _place(buf, kick(0.9), t0 + k * beat)
+                _place(buf, bass808(root, beat * 1.2, 0.42), t0 + k * beat)
+            _place(buf, clap(rng, 0.55), t0 + 2 * beat)
+            _place(buf, snare(rng, 0.35), t0 + 2 * beat)
+            step = 0.5
+            for h in np.arange(0, 4, step):
+                if b % 2 == 1 and h >= 3:  # hi-hat roll
+                    for r in np.arange(0, step, step / 4):
+                        _place(buf, hat(rng, 0.12), t0 + (h + r) * beat, pan=0.3)
+                else:
+                    _place(buf, hat(rng, 0.16 if h % 1 == 0 else 0.11), t0 + h * beat, pan=0.3)
+            _place(buf, pad(chord, bar, 0.32), t0)
+            _place(buf, epiano([chord[0] * 2, chord[2] * 2], beat * 0.9, 0.10), t0 + 1.5 * beat, pan=-0.2)
+        elif style == "chill":
+            for k in (0, 2.5):
+                _place(buf, kick(0.6), t0 + k * beat)
+            for k in (1, 3):
+                _place(buf, snare(rng, 0.25), t0 + k * beat)
+            for h in np.arange(0, 4, 0.5):
+                swing = 0.08 * beat if h % 1 else 0
+                _place(buf, hat(rng, 0.08, 0.04), t0 + h * beat + swing, pan=-0.25)
+            _place(buf, epiano(chord, bar * 0.95, 0.42), t0)
+            _place(buf, epiano([chord[-1] * 2], beat * 1.5, 0.14), t0 + 2.5 * beat, pan=0.3)
+            _place(buf, bass808(root * 2, beat * 1.8, 0.25), t0)
+            _place(buf, bass808(root * 2, beat * 1.2, 0.18), t0 + 2.5 * beat)
+        else:  # suspense
+            _place(buf, pad([root * 2, root * 3, root * 4], bar, 0.20, harmonics=3), t0)
+            _place(buf, pad([chord[0], chord[1]], bar, 0.22, harmonics=2), t0)
+            for e in np.arange(0, 4, 0.5):
+                _place(buf, bass808(root * 2, beat * 0.4, 0.28), t0 + e * beat)
+            for k in (0, 2):
+                _place(buf, kick(0.5), t0 + k * beat)
+            for q in np.arange(0, 4, 1):
+                _place(buf, hat(rng, 0.1, 0.03), t0 + q * beat + 0.5 * beat, pan=0.4)
+            if b % 4 == 3:  # rising swell into the next phrase
+                n = rng.standard_normal(int(bar * SR)) * np.linspace(0, 0.03, int(bar * SR))
+                _place(buf, np.diff(n, prepend=0), t0)
+
+    if style == "chill":  # vinyl crackle
+        crackle = np.zeros(buf.shape[1])
+        idx = rng.integers(0, len(crackle), size=int(seconds * 12))
+        crackle[idx] = rng.uniform(-0.15, 0.15, size=len(idx))
+        buf += crackle * 0.35 + rng.standard_normal(buf.shape) * 0.0006
+
+    buf = buf[:, :int(seconds * SR)]
+    buf = np.tanh(buf * 1.2)
+    buf /= max(1e-6, np.abs(buf).max()) / 0.89
+    fade = int(0.02 * SR)
+    buf[:, :fade] *= np.linspace(0, 1, fade)
+    buf[:, -fade:] *= np.linspace(1, 0, fade)
+
+    out = Path(out).with_suffix(".wav")
+    pcm = (buf.T * 32767).astype("<i2")
+    with wave.open(str(out), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(pcm.tobytes())
+    return out
+
+
+if __name__ == "__main__":
+    import sys
+    for s in STYLES:
+        print(make_beat(s, float(sys.argv[1]) if len(sys.argv) > 1 else 20, Path(f"beat_{s}"), seed=1))
