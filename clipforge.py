@@ -236,6 +236,86 @@ def fetch_input(src: str, workdir: Path, start=None, end=None, quality="720") ->
     return str(out), offset
 
 
+def pick_mode(args, src: str) -> str:
+    """'smart' (audio-first, for long Twitch/Kick streams) or 'full' (download + scan, for short videos)."""
+    if args.mode in ("smart", "twitch"):
+        log("Mode: Twitch / long stream -> Smart scan")
+        return "smart"
+    if args.mode in ("full", "youtube"):
+        log("Mode: YouTube / short video -> full scan")
+        return "full"
+    # auto: decide by how much we would have to download
+    try:
+        import yt_dlp
+        with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+            total = float(ydl.extract_info(src, download=False).get("duration") or 0)
+    except Exception:
+        total = 0
+    s0, e0 = parse_time(args.start) or 0, parse_time(args.end) or total
+    span = (e0 or 0) - s0
+    smart = span > 45 * 60 or (total == 0 and re.search(r"twitch\.tv|kick\.com", src))
+    log(f"Mode: auto -> {'Smart scan (long stream)' if smart else 'full scan (short video)'}"
+        + (f", {fmt_time(span).split('.')[0]} to scan" if span > 0 else ""))
+    return "smart" if smart else "full"
+
+
+def smart_scan(args, tr, src: str, workdir: Path, start=None, end=None) -> list[float]:
+    """Audio-only pass over a long stream: find the best moments without downloading the video.
+    Returns absolute timestamps (seconds) of the top moments."""
+    try:
+        import yt_dlp
+    except ImportError:
+        sys.exit("Smart scan needs yt-dlp (pip install yt-dlp).")
+    log("Smart scan: listening to the stream's audio to find the best moments ...")
+    with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+        meta = ydl.extract_info(src, download=False)
+    total = float(meta.get("duration") or 0)
+    s0 = start or 0.0
+    e0 = min(end, total) if (end and total) else (end or total or None)
+    if total:
+        log(f"  '{meta.get('title', '')}' - {fmt_time(total)} long, scanning {fmt_time(s0)} -> "
+            f"{fmt_time(e0 or total)}")
+    length = (e0 or 3600) - s0
+    ensure_space(workdir, 0.09e9 * length / 3600 * 1.3 + 2e8, f"Audio of {fmt_time(length)}")
+    opts = {"format": "ba/bestaudio/worst", "outtmpl": str(workdir / "scan_audio.%(ext)s"),
+            "quiet": True, "noprogress": True}
+    if os.path.isabs(FFMPEG):
+        opts["ffmpeg_location"] = str(Path(FFMPEG).parent)
+    if start is not None or end is not None:
+        from yt_dlp.utils import download_range_func
+        opts["download_ranges"] = download_range_func(None, [(s0, e0 if e0 else float("inf"))])
+    log(f"  downloading audio only (~{0.07 * length / 3600:.2f} GB) ...")
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.download([src])
+    files = [f for f in workdir.glob("scan_audio.*") if not f.name.endswith((".part", ".ytdl"))]
+    if not files:
+        sys.exit("Smart scan: audio download failed.")
+    audio = str(files[0])
+    dur = probe(audio)["duration"]
+    loud, bright = analyze_audio(audio, dur)
+    score, silent = excitement_curve(loud, bright, None)
+    n_cand = args.num * 3 if tr else args.num
+    cands = pick_moments(score, dur, n_cand, args.length, gap=20.0)
+    if tr:
+        log(f"  checking what was said in the top {len(cands)} moments ...")
+        for i, c in enumerate(cands, 1):
+            print(f"\r[clipforge]   {i}/{len(cands)}", end="", flush=True)
+            enrich_with_transcript(c, tr, audio, dur, args.min_len, args.max_len, workdir)
+        print()
+    cands.sort(key=lambda c: c.score, reverse=True)
+    chosen = []
+    for c in cands:
+        if all(abs(c.peak - o.peak) > args.length for o in chosen):
+            chosen.append(c)
+        if len(chosen) >= args.num:
+            break
+    for f in files:
+        f.unlink(missing_ok=True)
+    moments = sorted(s0 + c.peak for c in chosen)
+    log("  best moments found: " + ", ".join(fmt_time(m).split(".")[0] for m in moments))
+    return moments
+
+
 def remove_dir(d: Path):
     """Delete a folder; retry because Windows keeps files locked for a moment after a process exits."""
     import time
@@ -998,7 +1078,7 @@ def build_finals(clips_out: list[Path], durs: list[float], platforms: list[str],
     return finals
 
 
-def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, center, first_idx):
+def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, center, first_idx, shift=8.0):
     src, offset = fetch_input(src_in, workdir, start_s, end_s, args.quality)
     info = probe(src)
     if not info["has_video"]:
@@ -1019,7 +1099,7 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
     if center is not None:
         # trust the timestamp: strongly prefer the action right around it
         t = np.arange(len(score)) * HOP
-        score = score + 3.0 * np.exp(-0.5 * ((t - (center - offset + 8)) / 20) ** 2)
+        score = score + 3.0 * np.exp(-0.5 * ((t - (center - offset + shift)) / 20) ** 2)
 
     n_cand = n * 3 if tr else n
     log(f"Step 2/4  finding the best moment(s) ...")
@@ -1121,6 +1201,10 @@ def main(argv=None):
     ap.add_argument("-m", "--moments", default=None,
                     help="timestamps of great moments, e.g. '3:00:35, 1:22:10' -> one clip each, "
                          "downloads only ~2 min around each (a link with ?t=3h0m35s works too)")
+    ap.add_argument("--mode", choices=["auto", "youtube", "twitch", "full", "smart"], default="auto",
+                    help="for links without timestamps: youtube/full = download the whole (short) video and scan it; "
+                         "twitch/smart = Smart scan for long streams (audio first, then video only around the best "
+                         "moments); auto = Smart scan if more than 45 min to scan (default)")
     ap.add_argument("--before", type=float, default=60, help="seconds to grab before each moment (default 60)")
     ap.add_argument("--after", type=float, default=60, help="seconds to grab after each moment (default 60)")
     ap.add_argument("--start", default=None, help="only use the video from this time, e.g. 1:30:00")
@@ -1157,21 +1241,31 @@ def main(argv=None):
                 log(f"Whisper failed to load ({e}) -> no captions")
         font = pick_font(args.font)
 
+        is_url = bool(re.match(r"^https?://", src_in))
         if moments:
             log(f"Moment mode: {len(moments)} timestamp(s) -> 1 clip each, downloading only "
                 f"{args.before:.0f}s before / {args.after:.0f}s after each one")
-            jobs = [(max(0.0, m - args.before), m + args.after, 1, m) for m in moments]
+            jobs = [(max(0.0, m - args.before), m + args.after, 1, m, 8.0) for m in moments]
+        elif is_url and pick_mode(args, src_in) == "smart":
+            found = smart_scan(args, tr, src_in, workdir, parse_time(args.start), parse_time(args.end))
+            if not found:
+                sys.exit("Smart scan found no moments.")
+            # we know exactly where each peak is -> grab just enough video around it
+            b, a = args.length * 0.8 + 8, args.length * 0.5 + 8
+            log(f"Smart scan: downloading only ~{b + a:.0f}s of video around each of {len(found)} moments")
+            jobs = [(max(0.0, m - b), m + a, 1, m, 0.0) for m in found]
         else:
-            jobs = [(parse_time(args.start), parse_time(args.end), args.num, None)]
+            jobs = [(parse_time(args.start), parse_time(args.end), args.num, None, 8.0)]
 
         outputs, durs, report = [], [], []
-        for ji, (js, je, n, center) in enumerate(jobs, 1):
+        for ji, (js, je, n, center, shift) in enumerate(jobs, 1):
             if center is not None:
                 log(f"=== Moment {ji}/{len(jobs)} at {fmt_time(center)} ===")
             jdir = Path(tempfile.mkdtemp(prefix="job_", dir=workdir))
             try:
                 for out, title, c, offset, rank in process_job(args, tr, font, src_in, jdir, outdir,
-                                                               js, je, n, center, len(outputs) + 1):
+                                                               js, je, n, center, len(outputs) + 1,
+                                                               shift=shift):
                     outputs.append(out)
                     durs.append(probe(str(out))["duration"])
                     report.append({"file": out.name, "thumbnail": out.with_suffix(".jpg").name,

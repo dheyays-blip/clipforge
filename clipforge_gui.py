@@ -78,6 +78,13 @@ class App(tk.Tk):
             row += 1
 
         header("1. What to clip")
+        add("Video type", "mode", "Auto (picks for you)", widget="combo",
+            values=["Auto (picks for you)", "YouTube video (short, 5-45 min)", "Twitch / Kick stream (long, hours)"])
+        ttk.Label(f, foreground="#666", text="YouTube = downloads the whole video and scans it. "
+                  "Twitch = Smart scan: listens to the audio of the whole stream first (~70 MB/hour), then downloads "
+                  "video only around the best moments. With timestamps, only those moments are downloaded.",
+                  wraplength=560).grid(row=row, column=1, columnspan=2, sticky="w")
+        row += 1
         add("Stream link or video file", "input", browse="file")
         add("Timestamps (e.g. 3:00:35, 1:22:10)", "moments", "")
         ttk.Label(f, foreground="#666", text="Tip: a Twitch link with ?t=3h0m35s works alone. One clip per "
@@ -86,7 +93,7 @@ class App(tk.Tk):
         row += 1
         add("…or scan from (optional)", "start", "")
         add("…to (optional)", "end", "")
-        add("Clips when scanning", "num", "5")
+        add("How many clips (if no timestamps)", "num", "5")
 
         header("2. Output")
         add("Save clips to (needs free space)", "out", str(Path.home() / "ClipForge_output"), browse="dir")
@@ -177,6 +184,8 @@ class App(tk.Tk):
                "--caption-color", v["caption_color"], "--whisper-model", v["whisper_model"],
                "--platform", v["platform"]]
         cmd += ["--commentary", v["commentary"] or "off"]
+        mode = v.get("mode", "")
+        cmd += ["--mode", "youtube" if mode.startswith("YouTube") else "twitch" if mode.startswith("Twitch") else "auto"]
         if v["moments"]:
             cmd += ["--moments", v["moments"]]
         if v["start"]:

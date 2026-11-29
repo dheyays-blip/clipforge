@@ -42,6 +42,14 @@ python clipforge.py "https://www.twitch.tv/videos/2939504732?t=3h0m35s"
 python clipforge.py "https://www.twitch.tv/videos/2939504732" -m "3:00:35, 1:22:10"
 ```
 
+## YouTube videos vs Twitch streams
+| Video type | What ClipForge does | Download |
+|---|---|---|
+| **YouTube video** (5-45 min) | downloads the whole video and scans sound + picture | ~1.8 GB/hour at 720p |
+| **Twitch / Kick stream** (hours) | **Smart scan**: downloads only the audio of the whole stream, finds the best moments, then downloads ~40 s of video around each | ~70 MB/hour + ~15 MB per clip |
+
+`--mode auto` (default) picks Smart scan when there is more than 45 minutes to scan. Force with `--mode youtube` or `--mode twitch`.
+
 ## Install (Windows / Mac / Linux)
 1. Install **Python 3.9+** and **ffmpeg** (Windows: `winget install ffmpeg`, Mac: `brew install ffmpeg`, Linux: `sudo apt install ffmpeg`).
 2. In this folder:

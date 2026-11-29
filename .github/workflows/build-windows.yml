@@ -48,6 +48,20 @@ jobs:
           # scan mode with stack layout -> several clips + platform finals
           python clipforge.py ci_test.mp4 --start 0:20 --end 2:40 -n 2 --length 20 --no-captions --voiceover off --layout stack --facecam 0:0.30:0.12:0.23 --music hype --preset ultrafast -o ci_out2
           if ($LASTEXITCODE -ne 0) { throw "scan mode failed" }
+          # Twitch-style stream (separate audio-only track) served locally -> Smart scan
+          New-Item -ItemType Directory -Force -Path srv | Out-Null
+          ./ffmpeg.exe -y -v error -i ci_test.mp4 -map 0:v -map 0:a -c:v libx264 -preset ultrafast -c:a aac -f hls -hls_time 6 -hls_playlist_type vod -master_pl_name master.m3u8 -var_stream_map "v:0,agroup:aud a:0,agroup:aud,name:audio_only" -hls_segment_filename "srv/%v_%03d.ts" "srv/%v.m3u8"
+          $srv = Start-Process python -ArgumentList "-m","http.server","8765" -WorkingDirectory srv -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 3
+          python clipforge.py "http://127.0.0.1:8765/master.m3u8" --mode twitch -n 2 --length 20 --no-captions --commentary auto --music suspense --preset ultrafast -o ci_out3
+          $smartExit = $LASTEXITCODE
+          python clipforge.py "http://127.0.0.1:8765/master.m3u8" --mode youtube -n 2 --length 20 --no-captions --preset ultrafast -o ci_out4
+          $fullExit = $LASTEXITCODE
+          Stop-Process -Id $srv.Id -Force
+          if ($smartExit -ne 0) { throw "smart scan (twitch mode) failed" }
+          if ($fullExit -ne 0) { throw "full scan (youtube mode) failed" }
+          if (@(Get-ChildItem ci_out3 -Filter "clip_*.mp4").Count -lt 2) { throw "smart scan made too few clips" }
+          if (@(Get-ChildItem ci_out4 -Filter "clip_*.mp4").Count -lt 2) { throw "youtube mode made too few clips" }
           $c1 = @(Get-ChildItem ci_out1 -Filter "clip_*.mp4").Count
           $c2 = @(Get-ChildItem ci_out2 -Filter "clip_*.mp4").Count
           $f2 = @(Get-ChildItem ci_out2 -Filter "FINAL_*.mp4").Count
