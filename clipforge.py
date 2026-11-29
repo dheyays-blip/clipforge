@@ -607,7 +607,7 @@ def video_filter(args, info, W, H, D, P):
     g += f";{chain}ass=subs.ass"
     if args.progress_bar:
         bh = max(6, H // 160)
-        g += f",drawbox=x=0:y=ih-{bh}:w='iw*t/{D:.3f}':h={bh}:color=0xFFD700@0.95:t=fill"
+        g += f",drawbox=x=0:y=ih-{bh}:w='if(isnan(t),1,max(1,iw*t/{D:.3f}))':h={bh}:color=0xFFD700@0.95:t=fill"
     g += f",fade=t=in:st=0:d=0.25,fade=t=out:st={max(0, D - 0.45):.2f}:d=0.45[vout]"
     return g
 
