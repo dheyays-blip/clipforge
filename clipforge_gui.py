@@ -25,11 +25,32 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("ClipForge - auto clipper")
-        self.geometry("860x980")
+        sh = self.winfo_screenheight()
+        self.geometry(f"880x{min(980, sh - 120)}+40+10")
         self.q = queue.Queue()
         self.after(100, self.poll)
-        f = ttk.Frame(self, padding=12)
-        f.pack(fill="both", expand=True)
+        # bottom bar (always visible): Make clips button + progress log
+        bottom = ttk.Frame(self, padding=(12, 4, 12, 12))
+        bottom.pack(side="bottom", fill="x")
+        self.btn = ttk.Button(bottom, text="Make clips", command=self.start)
+        self.btn.pack(fill="x", pady=(0, 6), ipady=4)
+        self.log = tk.Text(bottom, height=9, bg="#111", fg="#ddd")
+        self.log.pack(fill="x")
+        # scrollable settings area (mouse wheel works anywhere on it)
+        outer = ttk.Frame(self)
+        outer.pack(side="top", fill="both", expand=True)
+        canvas = tk.Canvas(outer, highlightthickness=0)
+        sb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        f = ttk.Frame(canvas, padding=12)
+        win = canvas.create_window((0, 0), window=f, anchor="nw")
+        f.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width))
+        self.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120), "units"))
+        self.bind_all("<Button-4>", lambda e: canvas.yview_scroll(-1, "units"))
+        self.bind_all("<Button-5>", lambda e: canvas.yview_scroll(1, "units"))
         f.columnconfigure(1, weight=1)
         self.vars = {}
         row = 0
@@ -104,12 +125,6 @@ class App(tk.Tk):
         ttk.Checkbutton(f, text="Hide swear words in captions (F**K) - safer for YouTube",
                         variable=self.censor).grid(row=row, column=1, sticky="w")
         row += 1
-        self.btn = ttk.Button(f, text="Make clips", command=self.start)
-        self.btn.grid(row=row, column=0, columnspan=3, pady=8, sticky="ew")
-        row += 1
-        self.log = tk.Text(f, height=14, bg="#111", fg="#ddd")
-        self.log.grid(row=row, column=0, columnspan=3, sticky="nsew")
-        f.rowconfigure(row, weight=1)
         self.load_settings()
 
     SETTINGS = Path.home() / ".clipforge_settings_v2.json"
