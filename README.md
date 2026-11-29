@@ -87,6 +87,7 @@ python clipforge.py "https://www.twitch.tv/videos/123456789" -n 8
 | `--layout blur\|crop\|stack\|landscape` | output format |
 | `--music hype\|chill\|suspense\|auto` | built-in copyright-free beats (made by ClipForge itself), auto-ducked under the streamer |
 | `--music file_or_folder` | or your own music (random track per clip from a folder) |
+| `--commentary auto` | mysterious narrator: hook, "Wait for it..." + whoosh + darkened edges before the moment, boom on it, reaction line after. Or your own: `"opener \| tease \| after"` |
 | `--no-censor` | show swear words in captions (default hides them: `F**K`) |
 | `--voiceover auto\|off\|"your text"` | voiceover hook |
 | `--voice` | any edge-tts voice, e.g. `en-US-AriaNeural`, `hi-IN-MadhurNeural` |

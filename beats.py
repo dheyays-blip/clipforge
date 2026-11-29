@@ -176,3 +176,39 @@ if __name__ == "__main__":
     import sys
     for s in STYLES:
         print(make_beat(s, float(sys.argv[1]) if len(sys.argv) > 1 else 20, Path(f"beat_{s}"), seed=1))
+
+
+def make_sfx(duration: float, hit_at: float, out: Path, riser_len: float = 1.8) -> Path:
+    """Suspense sound effects: a rising whoosh that ends exactly at `hit_at`, then a deep boom."""
+    n = int(duration * SR) + SR
+    buf = np.zeros((2, n))
+    rng = np.random.default_rng(7)
+    rl = min(riser_len, max(0.5, hit_at - 0.1))
+    m = int(rl * SR)
+    noise = rng.standard_normal(m)
+    # time-varying one-pole low-pass: dull -> bright
+    alpha = np.linspace(0.02, 0.6, m)
+    y = np.empty(m)
+    acc = 0.0
+    for i in range(m):
+        acc += alpha[i] * (noise[i] - acc)
+        y[i] = acc
+    t = np.arange(m) / SR
+    sweep = np.sin(2 * np.pi * np.cumsum(np.linspace(180, 1100, m)) / SR) * 0.25
+    riser = (y * 1.6 + sweep) * np.linspace(0.0, 1.0, m) ** 2.2
+    _place(buf, riser * 0.7, hit_at - rl)
+    # boom
+    bt = _t(1.6)
+    f = 42 + 70 * np.exp(-bt / 0.06)
+    boom = np.tanh(2.5 * np.sin(2 * np.pi * np.cumsum(f) / SR)) * np.exp(-bt / 0.45)
+    crack = np.diff(rng.standard_normal(len(bt)), prepend=0) * np.exp(-bt / 0.03) * 0.6
+    _place(buf, (boom + crack) * 0.9, hit_at)
+    buf = buf[:, :int(duration * SR)]
+    buf /= max(1e-6, np.abs(buf).max()) / 0.85
+    out = Path(out).with_suffix(".wav")
+    with wave.open(str(out), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes((buf.T * 32767).astype("<i2").tobytes())
+    return out

@@ -43,7 +43,7 @@ jobs:
           ./ffmpeg.exe -y -v error -f lavfi -i "testsrc2=s=1280x720:r=30:d=180" -f lavfi -i "anoisesrc=d=180:a=0.02" -f lavfi -i "sine=f=600:d=3,volume=8" -f lavfi -i "sine=f=900:d=3,volume=8" -filter_complex "[2:a]adelay=50000|50000[b1];[3:a]adelay=130000|130000[b2];[1:a][b1][b2]amix=inputs=3:duration=first:normalize=0[a]" -map 0:v -map "[a]" -c:v libx264 -preset ultrafast -c:a aac ci_test.mp4
           ./ffmpeg.exe -y -v error -f lavfi -i "sine=f=330:d=20,volume=0.4" ci_music.mp3
           # moment mode, captions with tiny whisper, voiceover + outro + music
-          python clipforge.py ci_test.mp4 -m "0:50" --whisper-model tiny --voiceover auto --outro "Follow for more!" --music ci_music.mp3 --preset ultrafast -o ci_out1
+          python clipforge.py ci_test.mp4 -m "0:50" --whisper-model tiny --commentary auto --outro "Follow for more!" --music ci_music.mp3 --preset ultrafast -o ci_out1
           if ($LASTEXITCODE -ne 0) { throw "moment mode failed" }
           # scan mode with stack layout -> several clips + platform finals
           python clipforge.py ci_test.mp4 --start 0:20 --end 2:40 -n 2 --length 20 --no-captions --voiceover off --layout stack --facecam 0:0.30:0.12:0.23 --music hype --preset ultrafast -o ci_out2

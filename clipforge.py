@@ -66,6 +66,13 @@ HYPE_PHRASES = {
 HOOK_TITLES = ["WAIT FOR IT...", "THIS WAS INSANE", "NO WAY THIS HAPPENED",
                "CLUTCH MOMENT", "UNBELIEVABLE", "DID THAT JUST HAPPEN?",
                "WATCH TILL THE END", "PURE CHAOS", "THE BEST MOMENT"]
+COMMENT_OPENERS = ["Everything was going fine... until this.", "This was supposed to be a normal moment.",
+                   "Nobody was ready for what happened next.", "Pay close attention to this.",
+                   "It all started so calm...", "Chat had no idea what was coming."]
+COMMENT_TEASES = ["Wait for it...", "Watch closely...", "Here it comes...", "Look what happens next...",
+                  "Three... two... one..."]
+COMMENT_AFTERS = ["Nobody saw that coming.", "Yeah... that just happened.", "Chat went crazy after this.",
+                  "Absolutely unbelievable.", "No way that just happened."]
 HOOK_LINES = ["Wait for it...", "You will not believe what happens next.",
               "Watch this.", "This moment was absolutely insane.",
               "Keep watching, it gets crazy.", "Nobody expected this."]
@@ -465,7 +472,7 @@ def make_title(clip: Clip, idx: int) -> str:
 _EDGE_OK = True
 
 
-def tts(text: str, out: Path, voice: str) -> Path | None:
+def tts(text: str, out: Path, voice: str, mood: str = "normal") -> Path | None:
     global _EDGE_OK
     try:
         if not _EDGE_OK:
@@ -473,7 +480,8 @@ def tts(text: str, out: Path, voice: str) -> Path | None:
         import asyncio
         import edge_tts
         p = out.with_suffix(".mp3")
-        asyncio.run(edge_tts.Communicate(text, voice, rate="+6%").save(str(p)))
+        rate, pitch = ("-6%", "-4Hz") if mood == "mysterious" else ("+6%", "+0Hz")
+        asyncio.run(edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).save(str(p)))
         if p.exists() and p.stat().st_size > 1000:
             return p
     except Exception as e:  # offline or not installed
@@ -528,11 +536,15 @@ def ass_clean(s: str) -> str:
 
 
 def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, words_per_line=3,
-              clean=True):
+              clean=True, comments=None, layout="blur"):
     D = clip.dur
     cs = int(H * (0.052 if vertical else 0.07))
     ts = int(H * (0.040 if vertical else 0.06))
     mv = int(H * (0.27 if vertical else 0.08))
+    if layout == "stack":  # keep text off the streamer's face: put it on the seam below the facecam
+        title_mv, comment_mv = int(H * 0.37), int(H * 0.45)
+    else:
+        title_mv, comment_mv = int(H * (0.13 if vertical else 0.06)), int(H * (0.25 if vertical else 0.2))
     hl = {"yellow": "&H0000FFFF&", "green": "&H0000FF7F&", "red": "&H004040FF&",
           "cyan": "&H00FFFF00&", "pink": "&H00B469FF&"}.get(cap_color, "&H0000FFFF&")
     lines = [
@@ -545,7 +557,9 @@ def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, wo
         f"Style: Cap,{font},{cs},&H00FFFFFF,&H000000FF,&H00000000,&H96000000,-1,0,0,0,100,100,1,0,1,"
         f"{max(3, cs // 12)},{max(2, cs // 25)},2,60,60,{mv},1",
         f"Style: Title,{font},{ts},&H00101010,&H000000FF,&H0000D7FF,&H64000000,-1,0,0,0,100,100,1,0,3,"
-        f"{max(8, ts // 4)},0,8,80,80,{int(H * (0.13 if vertical else 0.06))},1",
+        f"{max(8, ts // 4)},0,8,80,80,{title_mv},1",
+        f"Style: Comment,{font},{int(ts * 0.9)},&H00FFFFFF,&H000000FF,&HB4000000,&H00000000,-1,0,0,0,100,100,1,0,3,"
+        f"{max(8, ts // 4)},0,8,90,90,{comment_mv},1",
         f"Style: Outro,{font},{ts},&H00FFFFFF,&H000000FF,&H00000000,&H96000000,-1,0,0,0,100,100,1,0,1,"
         f"{max(3, ts // 12)},2,5,80,80,0,1",
         "", "[Events]",
@@ -581,6 +595,9 @@ def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, wo
                 parts.append(f"{{\\c{hl}}}{ass_clean(txt)}{{\\c&H00FFFFFF&}}" if k == wi else ass_clean(txt))
             pop = "{\\fscx112\\fscy112\\t(0,90,\\fscx100\\fscy100)}" if wi == 0 else ""
             lines.append(f"Dialogue: 0,{ass_time(ws)},{ass_time(ev_end)},Cap,,0,0,0,,{pop}{' '.join(parts)}")
+    for cs_, ce_, ctext in (comments or []):
+        lines.append(f"Dialogue: 3,{ass_time(cs_)},{ass_time(ce_)},Comment,,0,0,0,,"
+                     f"{{\\fad(150,200)\\fscx90\\fscy90\\t(0,150,\\fscx100\\fscy100)}}{ass_clean(ctext)}")
     if outro_text:
         lines.append(f"Dialogue: 2,{ass_time(max(0, D - 2.5))},{ass_time(D)},Outro,,0,0,0,,"
                      f"{{\\fad(200,0)}}{ass_clean(outro_text.upper())}")
@@ -598,7 +615,7 @@ def parse_facecam(spec: str, sw: int, sh: int):
     return x, y, w, h
 
 
-def video_filter(args, info, W, H, D, P):
+def video_filter(args, info, W, H, D, P, dark=None):
     sw, sh = info.get("width", 1920), info.get("height", 1080)
     fps = args.fps
     base = f"[0:v]setpts=PTS-STARTPTS,fps={fps},format=yuv420p"
@@ -630,6 +647,9 @@ def video_filter(args, info, W, H, D, P):
         z = f"1+{args.zoom:.3f}*exp(-pow((in_time-{P:.2f})/0.45\\,2))"
         g += (f";{chain}zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={W}x{H}:fps={fps}[vz]")
         chain = "[vz]"
+    if dark:
+        g += f";{chain}vignette=angle=PI/3:enable='between(t,{dark[0]:.2f},{dark[1]:.2f})'[vd]"
+        chain = "[vd]"
     g += f";{chain}ass=subs.ass"
     if args.progress_bar:
         # a full-width yellow strip that slides in from the left as the clip plays
@@ -650,9 +670,6 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
 
     title = args.title if args.title else (make_title(clip, idx) if args.auto_title else "")
     outro = args.outro or ""
-    (cdir / "subs.ass").write_text(
-        build_ass(clip, W, H, font, title, outro, vertical, args.caption_color, clean=args.censor),
-        encoding="utf-8")
     if args.censor and title:
         title = censor(title)
 
@@ -666,19 +683,63 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
         game = f"[{n_in}:a]"
         n_in += 1
 
-    # voice lines: (file, start_time)
-    voices = []
-    if args.voiceover != "off":
-        rnd = random.Random(idx * 7 + 3)
+    # voice lines: (file, start_time); on-screen commentary: (start, end, text)
+    voices, comments = [], []
+    tease_window = None
+    outro_file, outro_d = None, 0.0
+    if outro:
+        outro_file = tts(outro, cdir / "outro", args.voice)
+        if outro_file:
+            outro_d = probe(str(outro_file))["duration"]
+    rnd = random.Random(idx * 7 + 3)
+    if args.commentary != "off":
+        if args.commentary == "auto":
+            lines3 = [rnd.choice(COMMENT_OPENERS), rnd.choice(COMMENT_TEASES), rnd.choice(COMMENT_AFTERS)]
+        else:
+            lines3 = ([x.strip() for x in args.commentary.split("|")] + ["", "", ""])[:3]
+        opener, tease, after = lines3
+        files = {}
+        for key, text in (("opener", opener), ("tease", tease), ("after", after)):
+            if text:
+                f_ = tts(text, cdir / f"c_{key}", args.voice, mood="mysterious")
+                if f_:
+                    files[key] = (f_, probe(str(f_))["duration"], text)
+        end_limit = D - (outro_d + 0.6 if outro_file else 0.3)
+        o_end = 0.0
+        if "tease" in files:
+            f_, d_, text = files["tease"]
+            t_start = P - d_ - 0.25
+            if t_start >= 0.3:
+                if "opener" in files and 0.25 + files["opener"][1] + 0.4 > t_start:
+                    files.pop("opener")  # not enough room before the moment - keep the tease
+                voices.append((f_, t_start))
+                comments.append((t_start, P, text))
+                tease_window = (t_start, P)
+        if "opener" in files:
+            f_, d_, text = files["opener"]
+            if 0.25 + d_ < end_limit:
+                voices.append((f_, 0.25))
+                comments.append((0.25, 0.25 + d_ + 0.3, text))
+                o_end = 0.25 + d_
+        if "after" in files:
+            f_, d_, text = files["after"]
+            a_start = max(P + 1.8, o_end + 0.4)
+            if a_start + d_ <= end_limit:
+                voices.append((f_, a_start))
+                comments.append((a_start, a_start + d_ + 0.3, text))
+        log(f"  commentary: {len(comments)} line(s)" + (" + suspense sound effects" if tease_window else ""))
+    elif args.voiceover != "off":
         text = rnd.choice(HOOK_LINES) if args.voiceover == "auto" else args.voiceover
         v = tts(text, cdir / "hook", args.voice)
         if v:
             voices.append((v, 0.25))
-    if outro:
-        v = tts(outro, cdir / "outro", args.voice)
-        if v:
-            vd = probe(str(v))["duration"]
-            voices.append((v, max(0.5, D - vd - 0.4)))
+    if outro_file:
+        voices.append((outro_file, max(0.5, D - outro_d - 0.4)))
+
+    (cdir / "subs.ass").write_text(
+        build_ass(clip, W, H, font, title, outro, vertical, args.caption_color, clean=args.censor,
+                  comments=comments, layout=args.layout),
+        encoding="utf-8")
 
     music = None
     style = (args.music or "").strip().lower().replace("built-in:", "").replace("builtin:", "").strip()
@@ -730,6 +791,13 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
         mix_inputs = [g_label] + mix_inputs
         if voices:
             af = [a.replace("asplit=3[vmix][vkey][vkey2]", "asplit=2[vmix][vkey]") for a in af]
+    if tease_window:
+        import beats
+        sfx = beats.make_sfx(D, tease_window[1], cdir / "sfx").resolve()
+        cmd += ["-i", str(sfx)]
+        af.append(f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo,volume={args.sfx_volume}[sfx]")
+        n_in += 1
+        mix_inputs.append("[sfx]")
     if len(mix_inputs) > 1:
         af.append(f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:normalize=0[amixed]")
         a_last = "[amixed]"
@@ -738,7 +806,7 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
     af.append(f"{a_last}loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,"
               f"afade=t=in:d=0.2,afade=t=out:st={max(0, D - 0.5):.2f}:d=0.5[aout]")
 
-    graph = video_filter(args, info, W, H, D, P) + ";" + ";".join(af)
+    graph = video_filter(args, info, W, H, D, P, dark=tease_window) + ";" + ";".join(af)
     (cdir / "graph.txt").write_text(graph, encoding="utf-8")  # for debugging only
     # pass the graph inline: -filter_complex_script was removed in ffmpeg 8
     safe = re.sub(r"[^\w]+", "_", title.strip('"').lower()).strip("_")[:40] or "clip"
@@ -885,6 +953,10 @@ def main(argv=None):
                     help="'auto' = AI hook line, 'off', or your own text to speak at the start")
     ap.add_argument("--voice", default="en-US-GuyNeural",
                     help="edge-tts voice (e.g. en-US-AriaNeural, en-GB-RyanNeural, hi-IN-MadhurNeural)")
+    ap.add_argument("--commentary", default="off",
+                    help="'auto' = mysterious narrator: hook at the start, 'Wait for it...' + whoosh before the big "
+                         "moment, boom on it, reaction line after. Or your own: 'opener | tease | after'. Default off")
+    ap.add_argument("--sfx-volume", type=float, default=0.55)
     ap.add_argument("--outro", default=None, help="outro text spoken + shown at the end, e.g. 'Follow for more!'")
     ap.add_argument("--music", default=None,
                     help="background music: hype | chill | suspense | auto (built-in, copyright-free beats) "

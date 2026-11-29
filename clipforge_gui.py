@@ -25,7 +25,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("ClipForge - auto clipper")
-        self.geometry("840x920")
+        self.geometry("860x980")
         self.q = queue.Queue()
         self.after(100, self.poll)
         f = ttk.Frame(self, padding=12)
@@ -78,9 +78,15 @@ class App(tk.Tk):
         add("Facecam box (stack only) x:y:w:h", "facecam", "0.75:0:0.25:0.3")
         add("Caption colour", "caption_color", "yellow", widget="combo",
             values=["yellow", "green", "red", "cyan", "pink"])
+        add("Commentary (story narrator)", "commentary", "auto", widget="editcombo", values=["auto", "off"])
+        ttk.Label(f, foreground="#666", text="auto = mysterious narrator: hook at the start, 'Wait for it...' + "
+                  "whoosh before the big moment, boom on it, reaction after. Or type your own 3 lines like: "
+                  "This was a normal drive... | Wait for it... | He did NOT see that coming",
+                  wraplength=560).grid(row=row, column=1, columnspan=2, sticky="w")
+        row += 1
         add("Voiceover ('off', 'auto' or your text)", "voiceover", "off")
-        add("Voice", "voice", "en-US-GuyNeural", widget="combo",
-            values=["en-US-GuyNeural", "en-US-AriaNeural", "en-US-ChristopherNeural",
+        add("Voice", "voice", "en-US-ChristopherNeural", widget="combo",
+            values=["en-US-ChristopherNeural", "en-US-GuyNeural", "en-US-AriaNeural", "en-US-ChristopherNeural",
                     "en-GB-RyanNeural", "en-IN-PrabhatNeural", "hi-IN-MadhurNeural", "es-ES-AlvaroNeural"])
         add("Outro text (optional)", "outro", "Follow for more!")
         add("Background music (pick or Browse)", "music", "hype", browse="dir", widget="editcombo",
@@ -141,6 +147,7 @@ class App(tk.Tk):
                "--voiceover", v["voiceover"] or "off", "--voice", v["voice"],
                "--caption-color", v["caption_color"], "--whisper-model", v["whisper_model"],
                "--platform", v["platform"]]
+        cmd += ["--commentary", v["commentary"] or "off"]
         if v["moments"]:
             cmd += ["--moments", v["moments"]]
         if v["start"]:
