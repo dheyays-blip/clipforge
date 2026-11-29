@@ -46,6 +46,9 @@ def _bundled(name: str) -> str:
 
 FFMPEG = os.environ.get("FFMPEG") or _bundled("ffmpeg")
 FFPROBE = os.environ.get("FFPROBE") or _bundled("ffprobe")
+# yt-dlp's partial-download check only looks on PATH, so put our bundled ffmpeg there
+if os.path.isabs(FFMPEG):
+    os.environ["PATH"] = str(Path(FFMPEG).parent) + os.pathsep + os.environ.get("PATH", "")
 # don't flash a black console window for every ffmpeg call on Windows
 NOWIN = {"creationflags": 0x08000000} if os.name == "nt" else {}
 HOP = 0.5  # analysis resolution in seconds
@@ -194,7 +197,7 @@ def fetch_input(src: str, workdir: Path, start=None, end=None, quality="720") ->
         if start is not None and end is not None and end <= start:
             sys.exit("End time must be after Start time.")
         length = (end or total or 3600) - (start or 0)
-        ensure_space(workdir, MB_PER_HOUR.get(quality, 3.6e9) * length / 3600 * 1.3 + 1e9,
+        ensure_space(workdir, MB_PER_HOUR.get(quality, 3.6e9) * length / 3600 * 1.3 + 3e8,
                      f"Downloading {fmt_time(length)} at {quality}p")
         if start is not None or (end is not None and total and end < total):
             from yt_dlp.utils import download_range_func
