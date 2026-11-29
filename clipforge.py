@@ -606,8 +606,10 @@ def video_filter(args, info, W, H, D, P):
         chain = "[vz]"
     g += f";{chain}ass=subs.ass"
     if args.progress_bar:
-        bh = max(6, H // 160)
-        g += f",drawbox=x=0:y=ih-{bh}:w='if(isnan(t),1,max(1,iw*t/{D:.3f}))':h={bh}:color=0xFFD700@0.95:t=fill"
+        # a full-width yellow strip that slides in from the left as the clip plays
+        bh = max(6, H // 160) // 2 * 2
+        g += (f"[vs];color=c=0xFFD700:s={W}x{bh}:r={fps}[bar];"
+              f"[vs][bar]overlay=x='-w+w*t/{D:.3f}':y=H-h:shortest=1:eval=frame")
     g += f",fade=t=in:st=0:d=0.25,fade=t=out:st={max(0, D - 0.45):.2f}:d=0.45[vout]"
     return g
 
