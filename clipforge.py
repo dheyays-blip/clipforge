@@ -454,6 +454,40 @@ def censor(text: str) -> str:
         if re.search(r"(?i)fuck|shit|bitch|nigg", out) else out
 
 
+MEME_RULES = [  # (regex on a lower-case word or 2-word phrase, sound, sticker text)
+    (r"^(ha){2,}h?$|^lmf?ao+$|^lol+$|^hehe+$", None, "LMAOOO"),
+    (r"^(let'?s go+|lets go+|let's goo+)$", "horn", "LET'S GOOO"),
+    (r"^(oh no+|no{3,}|bruh+|oops)$", "trombone", "BRUHHH"),
+    (r"^(what+|wait+|huh+|no way)$", "boom", "WHAT?!"),
+    (r"^(gg|clutch|insane|ez|w)$", "horn", "W"),
+]
+
+
+def find_memes(words, start, D, avoid=(), max_events=3, gap=3.0):
+    """Scan the transcript for meme-worthy words -> [(rel_time, sound, sticker)]."""
+    toks = [(a - start, re.sub(r"[^a-z' ]", "", w.lower()).strip()) for a, _, w in words]
+    cands = []
+    for i, (t, w) in enumerate(toks):
+        phrases = [w] + ([w + " " + toks[i + 1][1]] if i + 1 < len(toks) else [])
+        for ph in phrases:
+            for pat, sound, sticker in MEME_RULES:
+                if ph and re.match(pat, ph):
+                    cands.append((t, sound, sticker))
+                    break
+    out = []
+    for t, sound, sticker in cands:
+        if not (0.8 < t < D - 1.5):
+            continue
+        if any(a - 0.3 <= t <= b + 0.8 for a, b in avoid):
+            continue
+        if any(abs(t - o[0]) < gap for o in out):
+            continue
+        out.append((t, sound, sticker))
+        if len(out) >= max_events:
+            break
+    return out
+
+
 def make_title(clip: Clip, idx: int) -> str:
     # prefer a short, hype-y line the streamer actually said
     best, best_s = None, 0.0
@@ -536,7 +570,7 @@ def ass_clean(s: str) -> str:
 
 
 def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, words_per_line=3,
-              clean=True, comments=None, layout="blur"):
+              clean=True, comments=None, layout="blur", stickers=None):
     D = clip.dur
     cs = int(H * (0.052 if vertical else 0.07))
     ts = int(H * (0.040 if vertical else 0.06))
@@ -560,6 +594,8 @@ def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, wo
         f"{max(8, ts // 4)},0,8,80,80,{title_mv},1",
         f"Style: Comment,{font},{int(ts * 0.9)},&H00FFFFFF,&H000000FF,&HB4000000,&H00000000,-1,0,0,0,100,100,1,0,3,"
         f"{max(8, ts // 4)},0,8,90,90,{comment_mv},1",
+        f"Style: Sticker,{font},{int(ts * 1.5)},&H0000F0FF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,2,0,1,"
+        f"{max(5, ts // 7)},4,5,40,40,0,1",
         f"Style: Outro,{font},{ts},&H00FFFFFF,&H000000FF,&H00000000,&H96000000,-1,0,0,0,100,100,1,0,1,"
         f"{max(3, ts // 12)},2,5,80,80,0,1",
         "", "[Events]",
@@ -598,6 +634,14 @@ def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, wo
     for cs_, ce_, ctext in (comments or []):
         lines.append(f"Dialogue: 3,{ass_time(cs_)},{ass_time(ce_)},Comment,,0,0,0,,"
                      f"{{\\fad(150,200)\\fscx90\\fscy90\\t(0,150,\\fscx100\\fscy100)}}{ass_clean(ctext)}")
+    srnd = random.Random(int(clip.start * 10))
+    for st_t, st_text in (stickers or []):
+        x = int(W * srnd.uniform(0.28, 0.72))
+        y = int(H * (srnd.uniform(0.40, 0.52) if layout == "stack" else srnd.uniform(0.30, 0.45)))
+        rot = srnd.choice([-9, -6, 6, 9])
+        lines.append(f"Dialogue: 4,{ass_time(st_t)},{ass_time(min(D, st_t + 1.1))},Sticker,,0,0,0,,"
+                     f"{{\\pos({x},{y})\\frz{rot}\\fscx40\\fscy40\\t(0,120,\\fscx115\\fscy115)"
+                     f"\\t(120,220,\\fscx100\\fscy100)\\fad(0,250)}}{ass_clean(st_text)}")
     if outro_text:
         lines.append(f"Dialogue: 2,{ass_time(max(0, D - 2.5))},{ass_time(D)},Outro,,0,0,0,,"
                      f"{{\\fad(200,0)}}{ass_clean(outro_text.upper())}")
@@ -615,7 +659,7 @@ def parse_facecam(spec: str, sw: int, sh: int):
     return x, y, w, h
 
 
-def video_filter(args, info, W, H, D, P, dark=None):
+def video_filter(args, info, W, H, D, P, dark=None, bar=True):
     sw, sh = info.get("width", 1920), info.get("height", 1080)
     fps = args.fps
     base = f"[0:v]setpts=PTS-STARTPTS,fps={fps},format=yuv420p"
@@ -651,7 +695,7 @@ def video_filter(args, info, W, H, D, P, dark=None):
         g += f";{chain}vignette=angle=PI/3:enable='between(t,{dark[0]:.2f},{dark[1]:.2f})'[vd]"
         chain = "[vd]"
     g += f";{chain}ass=subs.ass"
-    if args.progress_bar:
+    if bar:
         # a full-width yellow strip that slides in from the left as the clip plays
         bh = max(6, H // 160) // 2 * 2
         g += (f"[vs];color=c=0xFFD700:s={W}x{bh}:r={fps}[bar];"
@@ -736,9 +780,17 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
     if outro_file:
         voices.append((outro_file, max(0.5, D - outro_d - 0.4)))
 
+    memes = []
+    if args.memes and clip.words:
+        avoid = [(cs_, ce_) for cs_, ce_, _ in comments]
+        if tease_window:
+            avoid.append((P - 0.8, P + 0.8))  # the commentary boom already hits here
+        memes = find_memes(clip.words, clip.start, D, avoid=avoid)
+        if memes:
+            log(f"  meme fx: " + ", ".join(f"{m[2]} @{m[0]:.1f}s" for m in memes))
     (cdir / "subs.ass").write_text(
         build_ass(clip, W, H, font, title, outro, vertical, args.caption_color, clean=args.censor,
-                  comments=comments, layout=args.layout),
+                  comments=comments, layout=args.layout, stickers=[(m[0], m[2]) for m in memes]),
         encoding="utf-8")
 
     music = None
@@ -798,6 +850,14 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
         af.append(f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo,volume={args.sfx_volume}[sfx]")
         n_in += 1
         mix_inputs.append("[sfx]")
+    meme_sounds = [(m[0], m[1]) for m in memes if m[1]]
+    if meme_sounds:
+        import beats
+        mtrack = beats.make_meme_track(D, meme_sounds, cdir / "memes").resolve()
+        cmd += ["-i", str(mtrack)]
+        af.append(f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo,volume={args.sfx_volume}[meme]")
+        n_in += 1
+        mix_inputs.append("[meme]")
     if len(mix_inputs) > 1:
         af.append(f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:normalize=0[amixed]")
         a_last = "[amixed]"
@@ -806,22 +866,96 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
     af.append(f"{a_last}loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,"
               f"afade=t=in:d=0.2,afade=t=out:st={max(0, D - 0.5):.2f}:d=0.5[aout]")
 
-    graph = video_filter(args, info, W, H, D, P, dark=tease_window) + ";" + ";".join(af)
+    post = (args.flash or args.replay) and 1.4 < P < D - 1.0
+    graph = video_filter(args, info, W, H, D, P, dark=tease_window, bar=args.progress_bar and not post) + ";" + ";".join(af)
     (cdir / "graph.txt").write_text(graph, encoding="utf-8")  # for debugging only
     # pass the graph inline: -filter_complex_script was removed in ffmpeg 8
     safe = re.sub(r"[^\w]+", "_", title.strip('"').lower()).strip("_")[:40] or "clip"
     out = outdir / f"clip_{idx:02d}_{safe}.mp4"
     venc = ["-c:v", args.encoder]
     venc += ["-crf", str(args.crf), "-preset", args.preset] if args.encoder == "libx264" else ["-b:v", "8M"]
+    main = (cdir / "main.mp4").resolve() if post else out.resolve()
     cmd += ["-filter_complex", graph, "-map", "[vout]", "-map", "[aout]",
             *venc, "-pix_fmt", "yuv420p", "-r", str(args.fps),
             "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-t", f"{D:.3f}",
-            "-movflags", "+faststart", str(out.resolve())]
+            "-movflags", "+faststart", str(main)]
     run(cmd, cwd=str(cdir))
     # thumbnail at the peak
-    run([FFMPEG, "-y", "-v", "error", "-ss", f"{max(0, P):.2f}", "-i", str(out), "-frames:v", "1",
+    run([FFMPEG, "-y", "-v", "error", "-ss", f"{max(0, P):.2f}", "-i", str(main), "-frames:v", "1",
          "-q:v", "2", str(out.with_suffix(".jpg"))])
+    if post:
+        story_edit(args, main, out, cdir, W, H, D, P, font, venc)
     return out, title
+
+
+def story_edit(args, main: Path, out: Path, cdir: Path, W, H, D, P, font, venc):
+    """Flash-forward hook (+ rewind) at the start and a slow-motion instant replay after the peak."""
+    fps = args.fps
+    segs = []  # (video filters, audio filters, duration, label)
+    if args.flash:
+        a, b = P - 0.5, P + 0.7
+        segs.append((f"trim={a:.3f}:{b:.3f},setpts=PTS-STARTPTS",
+                     f"atrim={a:.3f}:{b:.3f},asetpts=PTS-STARTPTS", b - a, "flash"))
+        segs.append((f"trim={a:.3f}:{b:.3f},setpts=PTS-STARTPTS,reverse,setpts=0.5*PTS,fps={fps},"
+                     f"noise=alls=28:allf=t,eq=saturation=0.25:contrast=1.2",
+                     f"atrim={a:.3f}:{b:.3f},asetpts=PTS-STARTPTS,areverse,atempo=2.0,volume=0.5",
+                     (b - a) / 2, "rewind"))
+    rp = min(P + 1.6, D - 0.6) if args.replay else D
+    segs.append((f"trim=0:{rp:.3f},setpts=PTS-STARTPTS", f"atrim=0:{rp:.3f},asetpts=PTS-STARTPTS", rp, "mainA"))
+    if args.replay:
+        a, b = max(0.0, P - 0.9), P + 0.9
+        zw = int(W * 1.18) // 2 * 2
+        segs.append((f"trim={a:.3f}:{b:.3f},setpts=2.0*(PTS-STARTPTS),fps={fps},scale={zw}:-2,crop={W}:{H},"
+                     f"vignette=angle=PI/3.5",
+                     f"atrim={a:.3f}:{b:.3f},asetpts=PTS-STARTPTS,atempo=0.5", (b - a) * 2, "replay"))
+        if D - rp > 0.05:
+            segs.append((f"trim={rp:.3f}:{D:.3f},setpts=PTS-STARTPTS",
+                         f"atrim={rp:.3f}:{D:.3f},asetpts=PTS-STARTPTS", D - rp, "mainB"))
+    n = len(segs)
+    total = sum(x[2] for x in segs)
+    # overlay text for rewind / replay segments
+    ts = int(H * 0.045)
+    ev, t = [], 0.0
+    for vf, af_, d, label in segs:
+        if label == "rewind":
+            ev.append(f"Dialogue: 0,{ass_time(t)},{ass_time(t + d)},Tag,,0,0,0,,{{\\fad(0,80)}}<< REWIND")
+        if label == "replay":
+            ev.append(f"Dialogue: 0,{ass_time(t)},{ass_time(t + d)},Tag,,0,0,0,,"
+                      f"{{\\t(0,300,\\alpha&H40&)\\t(300,600,\\alpha&H00&)}}REPLAY")
+            ev.append(f"Dialogue: 0,{ass_time(t)},{ass_time(t + d)},Slow,,0,0,0,,SLOW MO")
+        t += d
+    ass = "\n".join([
+        "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {W}", f"PlayResY: {H}", "ScaledBorderAndShadow: yes", "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: Tag,{font},{ts},&H00FFFFFF,&H000000FF,&H002020E0,&H00000000,-1,0,0,0,100,100,2,0,3,"
+        f"{max(8, ts // 4)},0,7,50,50,{int(H * 0.06)},1",
+        f"Style: Slow,{font},{int(ts * 0.6)},&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,2,0,1,"
+        f"3,0,7,55,50,{int(H * 0.06) + ts + 30},1",
+        "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text", *ev, ""])
+    (cdir / "story.ass").write_text(ass, encoding="utf-8")
+    g = [f"[0:v]split={n}" + "".join(f"[v{i}]" for i in range(n)),
+         f"[0:a]asplit={n}" + "".join(f"[a{i}]" for i in range(n))]
+    for i, (vf, af_, d, label) in enumerate(segs):
+        g.append(f"[v{i}]{vf},setsar=1,format=yuv420p[sv{i}]")
+        g.append(f"[a{i}]{af_},aresample=48000[sa{i}]")
+    g.append("".join(f"[sv{i}][sa{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=1[cv][ca]")
+    vchain = "[cv]ass=story.ass"
+    if args.progress_bar:
+        bh = max(6, H // 160) // 2 * 2
+        g.append(f"{vchain}[cvs]")
+        g.append(f"color=c=0xFFD700:s={W}x{bh}:r={fps}[bar]")
+        g.append(f"[cvs][bar]overlay=x='-w+w*t/{total:.3f}':y=H-h:shortest=1:eval=frame[vout]")
+    else:
+        g.append(f"{vchain}[vout]")
+    g.append("[ca]alimiter=limit=0.89[aout]")
+    run([FFMPEG, "-y", "-v", "error", "-i", str(main), "-filter_complex", ";".join(g),
+         "-map", "[vout]", "-map", "[aout]", *venc, "-pix_fmt", "yuv420p", "-r", str(fps),
+         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(out.resolve())],
+        cwd=str(cdir))
+    log(f"  story edit: " + " + ".join(x[3] for x in segs) + f" = {total:.1f}s")
 
 
 # max video length per platform (seconds)
@@ -957,6 +1091,12 @@ def main(argv=None):
                     help="'auto' = mysterious narrator: hook at the start, 'Wait for it...' + whoosh before the big "
                          "moment, boom on it, reaction line after. Or your own: 'opener | tease | after'. Default off")
     ap.add_argument("--sfx-volume", type=float, default=0.55)
+    ap.add_argument("--no-flash", dest="flash", action="store_false",
+                    help="turn off the flash-forward hook (1s of the big moment + rewind at the start)")
+    ap.add_argument("--no-replay", dest="replay", action="store_false",
+                    help="turn off the slow-motion instant replay after the big moment")
+    ap.add_argument("--no-memes", dest="memes", action="store_false",
+                    help="turn off meme sounds + text stickers (vine boom, sad trombone, air horn, LMAOOO)")
     ap.add_argument("--outro", default=None, help="outro text spoken + shown at the end, e.g. 'Follow for more!'")
     ap.add_argument("--music", default=None,
                     help="background music: hype | chill | suspense | auto (built-in, copyright-free beats) "
@@ -1033,7 +1173,7 @@ def main(argv=None):
                 for out, title, c, offset, rank in process_job(args, tr, font, src_in, jdir, outdir,
                                                                js, je, n, center, len(outputs) + 1):
                     outputs.append(out)
-                    durs.append(c.dur)
+                    durs.append(probe(str(out))["duration"])
                     report.append({"file": out.name, "thumbnail": out.with_suffix(".jpg").name,
                                    "title": title, "rank": rank, "moment": fmt_time(center) if center else None,
                                    "start": round(c.start + offset, 2), "end": round(c.end + offset, 2),

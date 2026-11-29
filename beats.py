@@ -212,3 +212,67 @@ def make_sfx(duration: float, hit_at: float, out: Path, riser_len: float = 1.8) 
         w.setframerate(SR)
         w.writeframes((buf.T * 32767).astype("<i2").tobytes())
     return out
+
+
+# ----------------------------------------------------------------------------- meme sounds
+def _saw(freq, dur, harmonics=10):
+    t = _t(dur)
+    f = np.broadcast_to(np.asarray(freq, dtype=float), t.shape) if np.ndim(freq) else np.full_like(t, freq)
+    ph = 2 * np.pi * np.cumsum(f) / SR
+    return sum(np.sin(h * ph) / h for h in range(1, harmonics + 1))
+
+
+def vine_boom():
+    t = _t(1.4)
+    f = 48 + 90 * np.exp(-t / 0.05)
+    s = np.tanh(3 * np.sin(2 * np.pi * np.cumsum(f) / SR)) * np.exp(-t / 0.5)
+    # cheap "room" tail
+    out = s.copy()
+    for d, g in ((0.045, 0.5), (0.09, 0.3), (0.15, 0.18)):
+        k = int(d * SR)
+        out[k:] += s[:-k] * g
+    return out * 0.9
+
+
+def sad_trombone():
+    notes = [(293.66, 0.32), (277.18, 0.32), (261.63, 0.32), (246.94, 1.0)]
+    parts = []
+    for i, (f, d) in enumerate(notes):
+        t = _t(d)
+        vib = 1 + (0.025 * np.sin(2 * np.pi * 6 * t) * np.minimum(1, t / 0.3) if i == 3 else 0)
+        s = _saw(f * vib, d, 8) * np.minimum(1, t / 0.03) * np.minimum(1, (d - t) / 0.08)
+        parts.append(s)
+    return np.concatenate(parts) * 0.35
+
+
+def air_horn():
+    parts = []
+    for d in (0.16, 0.16, 0.7):
+        t = _t(d)
+        s = (_saw(466.16 * (1 + 0.004 * np.sin(2 * np.pi * 7 * t)), d, 12)
+             + _saw(587.33, d, 12) * 0.8 + _saw(698.46, d, 12) * 0.6)
+        s = np.tanh(1.8 * s) * np.minimum(1, t / 0.01) * np.minimum(1, (d - t) / 0.03)
+        parts += [s, np.zeros(int(0.05 * SR))]
+    return np.concatenate(parts) * 0.4
+
+
+MEME_SOUNDS = {"boom": vine_boom, "trombone": sad_trombone, "horn": air_horn}
+
+
+def make_meme_track(duration: float, events: list, out: Path) -> Path:
+    """events: [(time_seconds, 'boom'|'trombone'|'horn'), ...]"""
+    buf = np.zeros((2, int((duration + 3) * SR)))
+    for t, kind in events:
+        if kind in MEME_SOUNDS:
+            _place(buf, MEME_SOUNDS[kind](), t)
+    buf = buf[:, :int(duration * SR)]
+    peak = np.abs(buf).max()
+    if peak > 0:
+        buf /= peak / 0.85
+    out = Path(out).with_suffix(".wav")
+    with wave.open(str(out), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes((buf.T * 32767).astype("<i2").tobytes())
+    return out

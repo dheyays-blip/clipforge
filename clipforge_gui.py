@@ -121,6 +121,20 @@ class App(tk.Tk):
         self.captions = tk.BooleanVar(value=True)
         ttk.Checkbutton(f, text="Captions (Whisper)", variable=self.captions).grid(row=row, column=1, sticky="w")
         row += 1
+        header("4. Viral edits")
+        self.flash = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f, text="Flash-forward hook: start with 1s of the big moment, then << REWIND",
+                        variable=self.flash).grid(row=row, column=1, sticky="w")
+        row += 1
+        self.replay = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f, text="Instant replay: slow-motion zoomed REPLAY right after the big moment",
+                        variable=self.replay).grid(row=row, column=1, sticky="w")
+        row += 1
+        self.memes = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f, text="Meme sounds + stickers: vine boom on WHAT, sad trombone on BRUH, "
+                        "air horn on LET'S GO, LMAOOO on laughs", variable=self.memes).grid(
+            row=row, column=1, sticky="w")
+        row += 1
         self.censor = tk.BooleanVar(value=True)
         ttk.Checkbutton(f, text="Hide swear words in captions (F**K) - safer for YouTube",
                         variable=self.censor).grid(row=row, column=1, sticky="w")
@@ -178,6 +192,12 @@ class App(tk.Tk):
             cmd += ["--music", v["music"]]
         if not self.censor.get():
             cmd += ["--no-censor"]
+        if not self.flash.get():
+            cmd += ["--no-flash"]
+        if not self.replay.get():
+            cmd += ["--no-replay"]
+        if not self.memes.get():
+            cmd += ["--no-memes"]
         if not self.captions.get():
             cmd += ["--no-captions"]
         self.btn.config(state="disabled")
