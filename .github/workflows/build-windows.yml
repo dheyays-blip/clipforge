@@ -32,6 +32,29 @@ jobs:
           Copy-Item $bin.FullName .
           Copy-Item (Join-Path $bin.DirectoryName "ffprobe.exe") .
 
+      - name: Real clip test with the bundled ffmpeg (blocks release if it fails)
+        shell: pwsh
+        env:
+          FFMPEG: ${{ github.workspace }}\ffmpeg.exe
+          FFPROBE: ${{ github.workspace }}\ffprobe.exe
+        run: |
+          ./ffmpeg.exe -version | Select-Object -First 1
+          # 3 min test video: quiet noise with loud bursts at 0:50 and 2:10, plus a music track
+          ./ffmpeg.exe -y -v error -f lavfi -i "testsrc2=s=1280x720:r=30:d=180" -f lavfi -i "anoisesrc=d=180:a=0.02" -f lavfi -i "sine=f=600:d=3,volume=8" -f lavfi -i "sine=f=900:d=3,volume=8" -filter_complex "[2:a]adelay=50000|50000[b1];[3:a]adelay=130000|130000[b2];[1:a][b1][b2]amix=inputs=3:duration=first:normalize=0[a]" -map 0:v -map "[a]" -c:v libx264 -preset ultrafast -c:a aac ci_test.mp4
+          ./ffmpeg.exe -y -v error -f lavfi -i "sine=f=330:d=20,volume=0.4" ci_music.mp3
+          # moment mode, captions with tiny whisper, voiceover + outro + music
+          python clipforge.py ci_test.mp4 -m "0:50" --whisper-model tiny --voiceover auto --outro "Follow for more!" --music ci_music.mp3 --preset ultrafast -o ci_out1
+          if ($LASTEXITCODE -ne 0) { throw "moment mode failed" }
+          # scan mode with stack layout -> several clips + platform finals
+          python clipforge.py ci_test.mp4 --start 0:20 --end 2:40 -n 2 --length 20 --no-captions --voiceover off --layout stack --facecam 0.7:0:0.3:0.3 --preset ultrafast -o ci_out2
+          if ($LASTEXITCODE -ne 0) { throw "scan mode failed" }
+          $c1 = @(Get-ChildItem ci_out1 -Filter "clip_*.mp4").Count
+          $c2 = @(Get-ChildItem ci_out2 -Filter "clip_*.mp4").Count
+          $f2 = @(Get-ChildItem ci_out2 -Filter "FINAL_*.mp4").Count
+          Write-Host "clips: $c1 / $c2, finals: $f2"
+          if ($c1 -lt 1 -or $c2 -lt 2 -or $f2 -lt 1) { throw "expected clips were not produced" }
+          if (Test-Path ci_out1/.clipforge_temp) { throw "temp folder was not cleaned up" }
+
       - name: Build ClipForge.exe
         run: >
           pyinstaller --noconfirm --windowed --name ClipForge

@@ -701,12 +701,13 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
               f"afade=t=in:d=0.2,afade=t=out:st={max(0, D - 0.5):.2f}:d=0.5[aout]")
 
     graph = video_filter(args, info, W, H, D, P) + ";" + ";".join(af)
-    (cdir / "graph.txt").write_text(graph, encoding="utf-8")
+    (cdir / "graph.txt").write_text(graph, encoding="utf-8")  # for debugging only
+    # pass the graph inline: -filter_complex_script was removed in ffmpeg 8
     safe = re.sub(r"[^\w]+", "_", title.strip('"').lower()).strip("_")[:40] or "clip"
     out = outdir / f"clip_{idx:02d}_{safe}.mp4"
     venc = ["-c:v", args.encoder]
     venc += ["-crf", str(args.crf), "-preset", args.preset] if args.encoder == "libx264" else ["-b:v", "8M"]
-    cmd += ["-filter_complex_script", "graph.txt", "-map", "[vout]", "-map", "[aout]",
+    cmd += ["-filter_complex", graph, "-map", "[vout]", "-map", "[aout]",
             *venc, "-pix_fmt", "yuv420p", "-r", str(args.fps),
             "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-t", f"{D:.3f}",
             "-movflags", "+faststart", str(out.resolve())]
