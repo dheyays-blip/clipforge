@@ -319,6 +319,98 @@ def apply_gameplay(c, st, offset=0.0):
         log(f"  gameplay check {fmt_time(offset + c.peak).split('.')[0]}: {why} -> ranked down")
 
 
+_META = {}
+
+
+def fetch_meta(src: str) -> dict:
+    """yt-dlp info for a link (cached): duration, title, heatmap, subtitles..."""
+    if src not in _META:
+        import yt_dlp
+        with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+            _META[src] = ydl.extract_info(src, download=False) or {}
+    return _META[src]
+
+
+def heatmap_moments(meta: dict, n: int, length: float, start=None, end=None) -> list[tuple[float, float]]:
+    """YouTube 'Most replayed' graph -> [(time, value)] of the n highest, well-separated peaks."""
+    hm = meta.get("heatmap") or []
+    total = float(meta.get("duration") or 0)
+    pts = []
+    for h in hm:
+        try:
+            t = (float(h["start_time"]) + float(h["end_time"])) / 2
+            v = float(h["value"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if start is not None and t < start or end is not None and t > end:
+            continue
+        if t < max(20.0, 0.02 * total):   # everyone watches the first seconds - not a real peak
+            continue
+        pts.append((t, v))
+    if not pts:
+        return []
+    vals = np.array([v for _, v in pts])
+    # a real peak sticks out from its neighbours
+    pts.sort(key=lambda x: x[1], reverse=True)
+    seg_w = total / max(1, len(hm)) if total else 0.0
+    gap = max(length * 1.5, 30.0, 2.5 * seg_w)   # neighbouring high segments are one moment, not two
+    out = []
+    for t, v in pts:
+        if v < np.median(vals) * 1.15:
+            break
+        if all(abs(t - o[0]) > gap for o in out):
+            out.append((t, v))
+        if len(out) >= n:
+            break
+    return sorted(out)
+
+
+def parse_chat_file(f: Path, n_hops: int, offset: float = 0.0):
+    """YouTube live_chat (.json lines, videoOffsetTimeMsec) or Twitch rechat (content_offset_seconds)
+    -> (messages per HOP shifted 4 s earlier, all message times). (None, times) if too few messages."""
+    times = []
+    for line in Path(f).read_text(encoding="utf-8", errors="replace").splitlines():
+        for m in re.finditer(r'"videoOffsetTimeMsec"\s*:\s*"?(\d+)', line):
+            times.append(int(m.group(1)) / 1000)
+        for m in re.finditer(r'"content_offset_seconds"\s*:\s*([\d.]+)', line):
+            times.append(float(m.group(1)))
+    if len(times) < 50:
+        return None, times
+    rate = np.zeros(n_hops, dtype=np.float32)
+    for t in times:
+        i = int((t - offset - 4.0) / HOP)
+        if 0 <= i < n_hops:
+            rate[i] += 1
+    return rate, times
+
+
+def chat_rate(src: str, meta: dict, workdir: Path, n_hops: int, offset: float = 0.0) -> np.ndarray | None:
+    """Messages per HOP from the chat replay (YouTube live_chat / Twitch rechat), shifted ~4 s earlier
+    because chat reacts after the moment. None if the site gives no chat replay."""
+    subs = {**(meta.get("subtitles") or {}), **(meta.get("automatic_captions") or {})}
+    key = next((k for k in ("live_chat", "rechat") if k in subs), None)
+    if not key:
+        return None
+    try:
+        import yt_dlp
+        opts = {"skip_download": True, "writesubtitles": True, "subtitleslangs": [key], "quiet": True,
+                "outtmpl": str(workdir / "chat.%(ext)s")}
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([src])
+        f = next((x for x in workdir.glob("chat*") if x.is_file()), None)
+        if not f:
+            return None
+        rate, times = parse_chat_file(f, n_hops, offset)
+        f.unlink(missing_ok=True)
+        if rate is None:
+            return None
+        log(f"  chat replay: {len(times)} messages - using chat spikes as a signal")
+        return rate
+    except Exception as e:
+        log(f"  (chat replay not available: {type(e).__name__})")
+        return None
+
+
 def pick_mode(args, src: str) -> str:
     """'smart' (audio-first, for long Twitch/Kick streams) or 'full' (download + scan, for short videos)."""
     if args.mode in ("smart", "twitch"):
@@ -376,8 +468,7 @@ def smart_scan(args, tr, src: str, workdir: Path, start=None, end=None) -> list[
     except ImportError:
         sys.exit("Smart scan needs yt-dlp (pip install yt-dlp).")
     log("Smart scan: listening to the stream's audio to find the best moments ...")
-    with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
-        meta = ydl.extract_info(src, download=False)
+    meta = fetch_meta(src)
     total = float(meta.get("duration") or 0)
     s0 = start or 0.0
     e0 = min(end, total) if (end and total) else (end or total or None)
@@ -403,6 +494,9 @@ def smart_scan(args, tr, src: str, workdir: Path, start=None, end=None) -> list[
     dur = probe(audio)["duration"]
     loud, bright, boom = analyze_audio(audio, dur)
     score, silent = excitement_curve(loud, bright, None, boom)
+    chat = chat_rate(src, meta, workdir, len(score), s0)
+    if chat is not None:
+        score = score + 0.8 * np.clip(robust_z(smooth(chat, 3.0)), -2, 6)
     n_cand = args.num * 4 if tr else args.num * 3
     cands = pick_moments(score, dur, n_cand, args.length, gap=20.0)
     if tr:
@@ -525,8 +619,10 @@ def excitement_curve(loud, bright, scenes, boom=None):
     zc = np.clip(robust_z(smooth(scenes[:n], 2.0)), -3, 6) if scenes is not None else 0
     # game events: sudden deep-bass hits (explosions, crashes, gunfire) - a streamer's voice barely moves this
     zg = np.clip(robust_z(smooth(_spike(boom[:n]), 0.8)), -3, 6) if boom is not None else 0
+    # crashouts: loud for a long time (rage / yelling / laughing fits), not a single 1-second "wtf"
+    zsus = np.clip(robust_z(smooth(loud, 4.0)), 0, 6)
     # sudden jumps (reactions, screams, crashes) matter more than steady loud game music / cutscenes
-    score = 0.25 * zl + 0.40 * zs + 0.20 * zg + 0.05 * zb + 0.10 * zc
+    score = 0.20 * zl + 0.35 * zs + 0.20 * zg + 0.20 * zsus + 0.05 * zb + 0.10 * zc
     silent = loud < np.percentile(loud, 25)
     return smooth(score, 1.5), silent
 
@@ -640,8 +736,14 @@ def enrich_with_transcript(clip: Clip, tr: Transcriber, src, duration, min_len, 
     clip.text = " ".join(g[2] for g in clip.segments)
     hs, hits = hype_score(clip.text)
     wps = len(clip.words) / max(clip.dur, 1)
-    clip.hype_hits = hits
+    clip.hype_hits = list(hits)
     clip.score += 0.6 * min(hs, 6) + 0.25 * min(wps, 4)
+    # crashout = dense swearing / laughing / yelling around the moment, not one word
+    near = [w.lower() for a, _, w in words if clip.peak - 10 <= a <= clip.peak + 5]
+    rage = sum(1 for w in near if re.search(r"fuck|shit|bitch|damn|hell|bro+|what+|no+o\b|ha(ha)+|lmao|why", w))
+    if rage >= 4:
+        clip.score += 0.35 * min(rage, 10)
+        clip.hype_hits = clip.hype_hits + [f"crashout x{rage}"]
     # almost nobody talking = usually game music, credits or a cutscene, not a streamer moment
     if wps < 0.7:
         clip.score -= 1.5
@@ -673,7 +775,7 @@ MEME_RULES = [  # (regex on a lower-case word or 2-word phrase, sound, sticker t
 ]
 
 
-def find_memes(words, start, D, avoid=(), max_events=3, gap=3.0):
+def find_memes(words, start, D, avoid=(), max_events=2, gap=5.0):
     """Scan the transcript for meme-worthy words -> [(rel_time, sound, sticker)]."""
     toks = [(a - start, re.sub(r"[^a-z' ]", "", w.lower()).strip()) for a, _, w in words]
     cands = []
@@ -686,7 +788,7 @@ def find_memes(words, start, D, avoid=(), max_events=3, gap=3.0):
                     break
     out = []
     for t, sound, sticker in cands:
-        if not (0.8 < t < D - 1.5):
+        if not (3.0 < t < D - 1.5):   # not while the title is on screen
             continue
         if any(a - 0.3 <= t <= b + 0.8 for a, b in avoid):
             continue
@@ -812,7 +914,7 @@ def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, wo
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
     if title:
-        lines.append(f"Dialogue: 1,{ass_time(0)},{ass_time(min(3.2, D))},Title,,0,0,0,,"
+        lines.append(f"Dialogue: 1,{ass_time(0)},{ass_time(min(2.5, D))},Title,,0,0,0,,"
                      f"{{\\fad(120,300)\\fscx80\\fscy80\\t(0,180,\\fscx100\\fscy100)}}{ass_clean(title)}")
     # word-by-word captions, grouped into short punchy chunks
     words = [(s - clip.start, e - clip.start, re.sub(r"[^\w'?!%$#-]", "", w).upper())
@@ -876,7 +978,11 @@ def video_filter(args, info, W, H, D, P, dark=None, bar=True):
     if args.layout == "landscape":
         g = f"{base},scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2[v0]"
     elif args.layout == "crop":
-        g = f"{base},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}[v0]"
+        if args.hide_game_subs:   # zoom a little and drop the bottom ~14% where games print subtitles
+            g = (f"{base},scale={W}:{int(H * 1.16) // 2 * 2}:force_original_aspect_ratio=increase,"
+                 f"crop={W}:{H}:(iw-{W})/2:0[v0]")
+        else:
+            g = f"{base},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}[v0]"
     elif args.layout == "stack":
         x, y, w, h = parse_facecam(args.facecam, sw, sh)
         cam_h = int(H * 0.36) // 2 * 2
@@ -888,7 +994,9 @@ def video_filter(args, info, W, H, D, P, dark=None, bar=True):
              f"[c2]scale={W}:{cam_h}:force_original_aspect_ratio=decrease:flags=lanczos,"
              f"unsharp=5:5:0.8[cfg];"
              f"[cbg][cfg]overlay=(W-w)/2:(H-h)/2[cam];"
-             f"[b]scale=-2:{game_h},crop={W}:{game_h}[game];[cam][game]vstack[v0]")
+             + (f"[b]scale=-2:{int(game_h * 1.16) // 2 * 2},crop={W}:{game_h}:(iw-{W})/2:0[game];"
+                if args.hide_game_subs else f"[b]scale=-2:{game_h},crop={W}:{game_h}[game];")
+             + "[cam][game]vstack[v0]")
     else:  # blur
         g = (f"{base},split[a][b];"
              f"[a]scale={W // 4}:{H // 4}:force_original_aspect_ratio=increase,crop={W // 4}:{H // 4},"
@@ -910,7 +1018,7 @@ def video_filter(args, info, W, H, D, P, dark=None, bar=True):
         bh = max(6, H // 160) // 2 * 2
         g += (f"[vs];color=c=0xFFD700:s={W}x{bh}:r={fps}[bar];"
               f"[vs][bar]overlay=x='-w+w*t/{D:.3f}':y=H-h:shortest=1:eval=frame")
-    g += f",fade=t=in:st=0:d=0.25,fade=t=out:st={max(0, D - 0.45):.2f}:d=0.45[vout]"
+    g += f",fade=t=out:st={max(0, D - 0.45):.2f}:d=0.45[vout]"
     return g
 
 
@@ -1285,6 +1393,12 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
         if len(final) >= n:
             break
     ranked = list(final)
+    for c in final:   # never open on a black / loading frame: nudge the start forward (max 3 s)
+        for _ in range(3):
+            st = gameplay_stats(src, c.start, 0.8)
+            if not st or st["black"] < 0.5 or c.peak - c.start < 6:
+                break
+            c.start += 1.0
     if args.order == "time":
         final.sort(key=lambda c: c.start)
 
@@ -1326,7 +1440,7 @@ def main(argv=None):
     ap.add_argument("--font", default=None, help="caption font family (auto-detected)")
     ap.add_argument("--title", default=None, help="fixed hook title for every clip")
     ap.add_argument("--no-title", dest="auto_title", action="store_false", help="no hook title")
-    ap.add_argument("--voiceover", default="auto",
+    ap.add_argument("--voiceover", default="off",
                     help="'auto' = AI hook line, 'off', or your own text to speak at the start")
     ap.add_argument("--voice", default="en-US-GuyNeural",
                     help="edge-tts voice (e.g. en-US-AriaNeural, en-GB-RyanNeural, hi-IN-MadhurNeural)")
@@ -1348,6 +1462,9 @@ def main(argv=None):
     ap.add_argument("--music", default=None,
                     help="background music: hype | chill | suspense | auto (built-in, copyright-free beats) "
                          "OR a music file / folder of your own (random track per clip)")
+    ap.add_argument("--keep-game-subs", dest="hide_game_subs", action="store_false",
+                    help="crop/stack: keep the bottom of the game picture (by default it is trimmed so the game's "
+                         "own subtitles don't show twice next to ours)")
     ap.add_argument("--no-censor", dest="censor", action="store_false",
                     help="show swear words in captions uncensored (default: F**K style)")
     ap.add_argument("--music-volume", type=float, default=0.18)
@@ -1368,6 +1485,8 @@ def main(argv=None):
     ap.add_argument("-m", "--moments", default=None,
                     help="timestamps of great moments, e.g. '3:00:35, 1:22:10' -> one clip each, "
                          "downloads only ~2 min around each (a link with ?t=3h0m35s works too)")
+    ap.add_argument("--no-heatmap", dest="heatmap", action="store_false",
+                    help="don't use YouTube's 'Most replayed' graph to pick moments (used automatically when present)")
     ap.add_argument("--mode", choices=["auto", "youtube", "twitch", "full", "smart"], default="auto",
                     help="for links without timestamps: youtube/full = download the whole (short) video and scan it; "
                          "twitch/smart = Smart scan for long streams (audio first, then video only around the best "
@@ -1413,6 +1532,15 @@ def main(argv=None):
             log(f"Moment mode: {len(moments)} timestamp(s) -> 1 clip each, downloading only "
                 f"{args.before:.0f}s before / {args.after:.0f}s after each one")
             jobs = [(max(0.0, m - args.before), m + args.after, 1, m, 8.0) for m in moments]
+        elif is_url and args.heatmap and (hm := heatmap_moments(
+                fetch_meta(src_in), args.num, args.length, parse_time(args.start), parse_time(args.end))):
+            total = float(fetch_meta(src_in).get("duration") or 0)
+            w = max(total / 100.0, 10.0)   # YouTube splits the graph into ~100 parts
+            b, a = min(60.0, max(args.length * 0.8 + 8, w * 0.7)), min(60.0, max(args.length * 0.6 + 8, w * 0.7))
+            log("Most replayed (YouTube viewers' rewatch graph): " +
+                ", ".join(f"{fmt_time(t).split('.')[0]} ({v:.0%})" for t, v in hm))
+            log(f"Downloading only ~{b + a:.0f}s of video around each of {len(hm)} moments")
+            jobs = [(max(0.0, t - b), t + a, 1, t, 0.0) for t, _ in hm]
         elif is_url and pick_mode(args, src_in) == "smart":
             found = smart_scan(args, tr, src_in, workdir, parse_time(args.start), parse_time(args.end))
             if not found:

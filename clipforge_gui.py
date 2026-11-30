@@ -81,7 +81,8 @@ class App(tk.Tk):
         add("Video type", "mode", "Auto (picks for you)", widget="combo",
             values=["Auto (picks for you)", "Short video (5-45 min, e.g. YouTube)",
                     "Long video / stream (hours - Twitch, Kick or long YouTube)"])
-        ttk.Label(f, foreground="#666", text="YouTube = downloads the whole video and scans it. "
+        ttk.Label(f, foreground="#666", text="YouTube links use the 'Most replayed' graph automatically (the parts "
+                  "viewers rewatched most). Otherwise: short = downloads the whole video and scans it. "
                   "Twitch = Smart scan: listens to the audio of the whole stream first (~70 MB/hour), then downloads "
                   "video only around the best moments. With timestamps, only those moments are downloaded.",
                   wraplength=560).grid(row=row, column=1, columnspan=2, sticky="w")
@@ -108,7 +109,7 @@ class App(tk.Tk):
         add("Facecam box (stack only) x:y:w:h", "facecam", "0.75:0:0.25:0.3")
         add("Caption colour", "caption_color", "yellow", widget="combo",
             values=["yellow", "green", "red", "cyan", "pink"])
-        add("Commentary (story narrator)", "commentary", "auto", widget="editcombo", values=["auto", "off"])
+        add("Commentary (story narrator)", "commentary", "off", widget="editcombo", values=["off", "auto"])
         ttk.Label(f, foreground="#666", text="auto = mysterious narrator: hook at the start, 'Wait for it...' + "
                   "whoosh before the big moment, boom on it, reaction after. Or type your own 3 lines like: "
                   "This was a normal drive... | Wait for it... | He did NOT see that coming",
@@ -154,12 +155,18 @@ class App(tk.Tk):
         row += 1
         self.load_settings()
 
-    SETTINGS = Path.home() / ".clipforge_settings_v2.json"
+    SETTINGS = Path.home() / ".clipforge_settings_v3.json"
 
     def load_settings(self):
         try:
             import json
-            data = json.loads(self.SETTINGS.read_text(encoding="utf-8"))
+            if self.SETTINGS.exists():
+                data = json.loads(self.SETTINGS.read_text(encoding="utf-8"))
+            else:   # carry over older settings (output folder etc.) but use the new cleaner defaults
+                old = self.SETTINGS.with_name(".clipforge_settings_v2.json")
+                data = json.loads(old.read_text(encoding="utf-8")) if old.exists() else {}
+                for k in ("commentary", "layout"):
+                    data.pop(k, None)
             for k, v in data.items():
                 if k in self.vars and k not in ("input", "moments"):
                     self.vars[k].set(v)
