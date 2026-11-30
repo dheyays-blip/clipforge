@@ -135,8 +135,8 @@ class App(tk.Tk):
         ttk.Checkbutton(f, text="Flash-forward hook: start with 1s of the big moment, then << REWIND",
                         variable=self.flash).grid(row=row, column=1, sticky="w")
         row += 1
-        self.replay = tk.BooleanVar(value=True)
-        ttk.Checkbutton(f, text="Instant replay: slow-motion zoomed REPLAY right after the big moment",
+        self.replay = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="Instant replay (off by default): short slow-mo REPLAY, only when there is real action",
                         variable=self.replay).grid(row=row, column=1, sticky="w")
         row += 1
         self.memes = tk.BooleanVar(value=True)
@@ -210,8 +210,8 @@ class App(tk.Tk):
             cmd += ["--no-censor"]
         if not self.flash.get():
             cmd += ["--no-flash"]
-        if not self.replay.get():
-            cmd += ["--no-replay"]
+        if self.replay.get():
+            cmd += ["--replay"]
         if not self.memes.get():
             cmd += ["--no-memes"]
         if not self.motion.get():

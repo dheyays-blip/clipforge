@@ -43,7 +43,7 @@ jobs:
           ./ffmpeg.exe -y -v error -f lavfi -i "testsrc2=s=1280x720:r=30:d=180" -f lavfi -i "anoisesrc=d=180:a=0.02" -f lavfi -i "sine=f=600:d=3,volume=8" -f lavfi -i "sine=f=900:d=3,volume=8" -filter_complex "[2:a]adelay=50000|50000[b1];[3:a]adelay=130000|130000[b2];[1:a][b1][b2]amix=inputs=3:duration=first:normalize=0[a]" -map 0:v -map "[a]" -c:v libx264 -preset ultrafast -c:a aac ci_test.mp4
           ./ffmpeg.exe -y -v error -f lavfi -i "sine=f=330:d=20,volume=0.4" ci_music.mp3
           # moment mode, captions with tiny whisper, voiceover + outro + music
-          python clipforge.py ci_test.mp4 -m "0:50" --whisper-model tiny --commentary auto --outro "Follow for more!" --music ci_music.mp3 --preset ultrafast -o ci_out1
+          python clipforge.py ci_test.mp4 -m "0:50" --whisper-model tiny --commentary auto --replay --outro "Follow for more!" --music ci_music.mp3 --preset ultrafast -o ci_out1
           if ($LASTEXITCODE -ne 0) { throw "moment mode failed" }
           # scan mode with stack layout -> several clips + platform finals
           python clipforge.py ci_test.mp4 --start 0:20 --end 2:40 -n 2 --length 20 --no-captions --voiceover off --layout stack --facecam 0:0.30:0.12:0.23 --music hype --preset ultrafast -o ci_out2
@@ -81,6 +81,11 @@ jobs:
           $ps = (Get-Content ci_motion_smart/clips.json -Raw | ConvertFrom-Json)[0].start
           Write-Host "smart scan picked start=$ps"
           if ($ps -lt 90) { throw "smart scan picked the frozen-frame moment ($ps)" }
+          # detectors: cutscene black bars and black/loading screens must be ranked down
+          ./ffmpeg.exe -y -v error -f lavfi -i "testsrc2=s=1280x720:r=30:d=10" -vf "drawbox=x=0:y=0:w=iw:h=ih*0.12:color=black:t=fill,drawbox=x=0:y=ih*0.88:w=iw:h=ih*0.12:color=black:t=fill" ci_letterbox.mp4
+          ./ffmpeg.exe -y -v error -f lavfi -i "color=c=black:s=1280x720:r=30:d=6" ci_black.mp4
+          python -c "import clipforge as c; lb=c.gameplay_factor(c.gameplay_stats('ci_letterbox.mp4'))[0]; bl=c.gameplay_factor(c.gameplay_stats('ci_black.mp4'))[0]; print('letterbox factor', lb, 'black factor', bl); assert lb < 0.6 and bl < 0.2"
+          if ($LASTEXITCODE -ne 0) { throw "gameplay detectors (cutscene bars / black screen) failed" }
           $c1 = @(Get-ChildItem ci_out1 -Filter "clip_*.mp4").Count
           $c2 = @(Get-ChildItem ci_out2 -Filter "clip_*.mp4").Count
           $f2 = @(Get-ChildItem ci_out2 -Filter "FINAL_*.mp4").Count

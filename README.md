@@ -96,8 +96,9 @@ python clipforge.py "https://www.twitch.tv/videos/123456789" -n 8
 | `--music hype\|chill\|suspense\|auto` | built-in copyright-free beats (made by ClipForge itself), auto-ducked under the streamer |
 | `--music file_or_folder` | or your own music (random track per clip from a folder) |
 | `--commentary auto` | mysterious narrator: hook, "Wait for it..." + whoosh + darkened edges before the moment, boom on it, reaction line after. Or your own: `"opener \| tease \| after"` |
-| `--no-flash` / `--no-replay` / `--no-memes` | turn off the flash-forward hook, the slow-mo instant replay, or meme sounds + stickers (all on by default) |
-| `--no-motion-check` | keep moments even if the picture is still (by default maps, menus and pause screens are ranked down; Smart scan checks this with tiny 160p previews) |
+| `--no-flash` / `--no-memes` | turn off the flash-forward hook (opens on the most action-packed second near the moment) or meme sounds + stickers |
+| `--replay` | add a short slow-mo REPLAY after the moment - off by default, and only used when there is real on-screen action |
+| `--no-motion-check` | turn off the gameplay check. By default a moment's score is streamer hype x gameplay action: still maps/menus, black/loading screens and letterboxed cutscenes are ranked down, explosions/crashes (deep-bass hits) count extra. Smart scan checks the picture with tiny 160p previews |
 | `--no-censor` | show swear words in captions (default hides them: `F**K`) |
 | `--voiceover auto\|off\|"your text"` | voiceover hook |
 | `--voice` | any edge-tts voice, e.g. `en-US-AriaNeural`, `hi-IN-MadhurNeural` |

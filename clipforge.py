@@ -248,36 +248,75 @@ def fetch_input(src: str, workdir: Path, start=None, end=None, quality="720") ->
 MOTION_BEFORE, MOTION_AFTER = 6.0, 4.0   # window around a peak that must actually show something moving
 
 
-def motion_level(path: str, start: float | None = None, dur: float | None = None) -> float | None:
-    """Average frame-to-frame change (signalstats YDIF, 0-255) at 5 fps / 160 px.
-    Static maps, menus, loading and pause screens score ~0-1; real gameplay is usually 3+."""
+def _signal_frames(path: str, vf: str, start=None, dur=None) -> list[dict]:
+    """Run ffmpeg signalstats and return one dict of lavfi.signalstats.* values per analysed frame."""
     cmd = [FFMPEG, "-v", "error"]
     if start is not None:
         cmd += ["-ss", f"{max(0.0, start):.3f}"]
     if dur is not None:
         cmd += ["-t", f"{dur:.3f}"]
-    cmd += ["-i", path, "-an", "-sn", "-vf",
-            "fps=5,scale=160:-2,signalstats,metadata=print:key=lavfi.signalstats.YDIF:file=-",
-            "-f", "null", "-"]
+    cmd += ["-i", path, "-an", "-sn", "-vf", vf + ",signalstats,metadata=print:file=-", "-f", "null", "-"]
     p = subprocess.run(**NOWIN, args=cmd, capture_output=True, text=True, errors="replace")
-    vals = [float(m) for m in re.findall(r"lavfi\.signalstats\.YDIF=([\d.]+)", p.stdout)][1:]
-    return float(np.mean(vals)) if vals else None
+    frames, cur = [], None
+    for line in p.stdout.splitlines():
+        if line.startswith("frame:"):
+            m = re.search(r"pts_time:([\d.]+)", line)
+            cur = {"t": float(m.group(1)) if m else 0.0}
+            frames.append(cur)
+        elif cur is not None and "lavfi.signalstats." in line:
+            k, _, v = line.split("lavfi.signalstats.", 1)[1].partition("=")
+            try:
+                cur[k.strip()] = float(v)
+            except ValueError:
+                pass
+    return frames
 
 
-def motion_penalty(ydif: float | None) -> float:
-    """0 for moving footage, up to -2.5 for a frozen picture (map / menu / pause screen)."""
-    if ydif is None:
-        return 0.0
-    return -2.5 * max(0.0, 1.0 - ydif / 2.0)
+def gameplay_stats(path: str, start: float | None = None, dur: float | None = None) -> dict | None:
+    """How much is actually happening on screen: motion (YDIF), black/loading frames, cutscene letterbox."""
+    fr = _signal_frames(path, "fps=5,scale=160:-2", start, dur)[1:]
+    if not fr:
+        return None
+    ydif = np.array([f.get("YDIF", 0.0) for f in fr])
+    yavg = np.array([f.get("YAVG", 128.0) for f in fr])
+    # cinematic cutscenes in GTA & co. have black bars top and bottom; live gameplay/HUD fills the frame
+    bands = _signal_frames(path, "fps=2,scale=160:-2,split[t][b];[t]crop=iw:ih*0.08:0:0[t2];"
+                                 "[b]crop=iw:ih*0.08:0:ih-ih*0.08[b2];[t2][b2]vstack", start, dur)
+    bmax = np.array([f.get("YMAX", 255.0) for f in bands]) if bands else np.array([255.0])
+    letterbox = float(np.mean(bmax < 28)) if float(np.mean(yavg)) > 30 else 0.0
+    return {"ydif": float(ydif.mean()), "still": float(np.mean(ydif < 0.8)),
+            "black": float(np.mean(yavg < 22)), "letterbox": letterbox}
 
 
-def apply_motion(c, ydif, offset=0.0):
-    pen = motion_penalty(ydif)
-    c.score += pen
-    c.motion = ydif
-    if pen < -0.5:
-        log(f"  motion check {fmt_time(offset + c.peak).split('.')[0]}: picture mostly still "
-            f"(map/menu?) -> ranked down")
+def motion_level(path: str, start: float | None = None, dur: float | None = None) -> float | None:
+    st = gameplay_stats(path, start, dur)
+    return st["ydif"] if st else None
+
+
+def gameplay_factor(st: dict | None) -> tuple[float, str]:
+    """0.1 (nothing happening) .. 1.1 (lots of action). Unknown -> 1 (no change)."""
+    if not st:
+        return 1.0, ""
+    g = 0.2 + 0.9 * min(st["ydif"] / 4.0, 1.0)
+    why = ""
+    if st["black"] > 0.5:
+        g, why = min(g, 0.12), "black / loading screen"
+    elif st["still"] > 0.6:
+        why = "still picture (map / menu / pause?)"
+    if st["letterbox"] > 0.6:
+        g *= 0.5
+        why = why or "cutscene (black bars)"
+    return g, why
+
+
+def apply_gameplay(c, st, offset=0.0):
+    """Final score = streamer hype x gameplay action, so a 'wtf' over a boring screen ranks low."""
+    hype = float(np.log1p(np.exp(min(c.score, 30.0))))   # softplus: always positive, keeps the order
+    g, why = gameplay_factor(st)
+    c.score = hype * g
+    c.motion = st["ydif"] if st else None
+    if why:
+        log(f"  gameplay check {fmt_time(offset + c.peak).split('.')[0]}: {why} -> ranked down")
 
 
 def pick_mode(args, src: str) -> str:
@@ -303,7 +342,7 @@ def pick_mode(args, src: str) -> str:
     return "smart" if smart else "full"
 
 
-def preview_motion(src: str, t: float, workdir: Path) -> float | None:
+def preview_stats(src: str, t: float, workdir: Path) -> dict | None:
     """Download a ~10 s lowest-quality video snippet around t and measure how much the picture moves."""
     import yt_dlp
     from yt_dlp.utils import download_range_func
@@ -320,7 +359,7 @@ def preview_motion(src: str, t: float, workdir: Path) -> float | None:
         files = [f for f in workdir.glob(out.name + ".*") if not f.name.endswith((".part", ".ytdl"))]
         if not files:
             return None
-        v = motion_level(str(files[0]))
+        v = gameplay_stats(str(files[0]))
         for f in workdir.glob(out.name + ".*"):
             f.unlink(missing_ok=True)
         return v
@@ -362,8 +401,8 @@ def smart_scan(args, tr, src: str, workdir: Path, start=None, end=None) -> list[
         sys.exit("Smart scan: audio download failed.")
     audio = str(files[0])
     dur = probe(audio)["duration"]
-    loud, bright = analyze_audio(audio, dur)
-    score, silent = excitement_curve(loud, bright, None)
+    loud, bright, boom = analyze_audio(audio, dur)
+    score, silent = excitement_curve(loud, bright, None, boom)
     n_cand = args.num * 4 if tr else args.num * 3
     cands = pick_moments(score, dur, n_cand, args.length, gap=20.0)
     if tr:
@@ -374,10 +413,11 @@ def smart_scan(args, tr, src: str, workdir: Path, start=None, end=None) -> list[
         print()
     cands.sort(key=lambda c: c.score, reverse=True)
     if args.motion_check:
-        probe_n = min(len(cands), max(args.num * 2, args.num + 3))
-        log(f"  checking the picture moves in the top {probe_n} moments (tiny 160p previews) ...")
+        probe_n = min(len(cands), args.num * 3)
+        log(f"  checking the gameplay in the top {probe_n} moments (tiny 160p previews) ...")
         for c in cands[:probe_n]:
-            apply_motion(c, preview_motion(src, s0 + c.peak, workdir), s0)
+            apply_gameplay(c, preview_stats(src, s0 + c.peak, workdir), s0)
+        cands = cands[:probe_n]   # only moments whose gameplay we actually checked
         cands.sort(key=lambda c: c.score, reverse=True)
     chosen = []
     for c in cands:
@@ -419,8 +459,9 @@ def analyze_audio(path: str, duration: float):
                              "-f", "s16le", "-"], stdout=subprocess.PIPE)
     freqs = np.fft.rfftfreq(n, 1 / sr)
     hi_mask = freqs > 1000
+    low_mask = (freqs > 25) & (freqs < 150)   # voices sit above this; explosions / crashes / bass hits don't
     win = np.hanning(n).astype(np.float32)
-    loud, bright = [], []
+    loud, bright, boom = [], [], []
     buf = b""
     total = max(1, int(duration / HOP))
     while True:
@@ -437,11 +478,13 @@ def analyze_audio(path: str, duration: float):
         loud.extend(20 * np.log10(rms + 1e-6))
         spec = np.abs(np.fft.rfft(frames * win, axis=1)) ** 2
         bright.extend(spec[:, hi_mask].sum(1) / (spec.sum(1) + 1e-10))
+        boom.extend(10 * np.log10(spec[:, low_mask].sum(1) + 1e-9))
         pct = min(100, len(loud) * 100 // total)
         print(f"\r[clipforge]   audio analysis {pct:3d}%", end="", flush=True)
     proc.wait()
     print()
-    return np.array(loud, dtype=np.float32), np.array(bright, dtype=np.float32)
+    return (np.array(loud, dtype=np.float32), np.array(bright, dtype=np.float32),
+            np.array(boom, dtype=np.float32))
 
 
 def analyze_scenes(path: str, n_hops: int, fast: bool) -> np.ndarray:
@@ -463,22 +506,27 @@ def analyze_scenes(path: str, n_hops: int, fast: bool) -> np.ndarray:
     return counts
 
 
-def excitement_curve(loud, bright, scenes):
-    n = len(loud)
-    # spike = how much louder than the previous ~10 seconds
-    c = np.concatenate([[0], np.cumsum(loud)])
-    w = int(10 / HOP)
+def _spike(x, window_s=10.0):
+    """How far above its own previous ~10 s average a signal jumps (only upward jumps count)."""
+    n = len(x)
+    c = np.concatenate([[0], np.cumsum(x)])
+    w = int(window_s / HOP)
     idx = np.arange(n)
     lo = np.maximum(0, idx - w)
-    prev_mean = np.where(idx > 0, (c[idx] - c[lo]) / np.maximum(1, idx - lo), loud)
-    spike = np.clip(loud - prev_mean, 0, None)
+    prev_mean = np.where(idx > 0, (c[idx] - c[lo]) / np.maximum(1, idx - lo), x)
+    return np.clip(x - prev_mean, 0, None)
 
+
+def excitement_curve(loud, bright, scenes, boom=None):
+    n = len(loud)
     zl = np.clip(robust_z(smooth(loud, 1.0)), -3, 6)
-    zs = np.clip(robust_z(smooth(spike, 1.0)), -3, 6)
+    zs = np.clip(robust_z(smooth(_spike(loud), 1.0)), -3, 6)
     zb = np.clip(robust_z(smooth(bright, 1.0)), -3, 6)
     zc = np.clip(robust_z(smooth(scenes[:n], 2.0)), -3, 6) if scenes is not None else 0
+    # game events: sudden deep-bass hits (explosions, crashes, gunfire) - a streamer's voice barely moves this
+    zg = np.clip(robust_z(smooth(_spike(boom[:n]), 0.8)), -3, 6) if boom is not None else 0
     # sudden jumps (reactions, screams, crashes) matter more than steady loud game music / cutscenes
-    score = 0.30 * zl + 0.50 * zs + 0.10 * zb + 0.10 * zc
+    score = 0.25 * zl + 0.40 * zs + 0.20 * zg + 0.05 * zb + 0.10 * zc
     silent = loud < np.percentile(loud, 25)
     return smooth(score, 1.5), silent
 
@@ -1050,22 +1098,51 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
     return out, title
 
 
+def best_action_window(main: Path, P: float, D: float, win: float = 1.2) -> tuple[float, float]:
+    """Centre (in clip time) of the ~1.2 s with the most on-screen action within [P-3, P+2], and its motion.
+    Black / near-black frames never win."""
+    a0, b0 = max(0.6, P - 3.0), min(D - 0.7, P + 2.0)
+    if b0 - a0 < win:
+        return P, 0.0
+    fr = _signal_frames(str(main), "fps=10,scale=160:-2", a0, b0 - a0)[1:]
+    if len(fr) < 4:
+        return P, 0.0
+    t = np.array([a0 + f["t"] for f in fr])
+    if t.max() > b0 + 1.0:  # some builds report absolute timestamps after -ss
+        t = t - t.min() + a0
+    ydif = np.array([f.get("YDIF", 0.0) for f in fr])
+    yavg = np.array([f.get("YAVG", 128.0) for f in fr])
+    k = max(1, int(win * 10))
+    best, best_c = -1.0, P
+    for i in range(0, len(fr) - k + 1):
+        if yavg[i:i + k].mean() < 25:      # black / loading frames
+            continue
+        m = float(ydif[i:i + k].mean())
+        if m > best:
+            best, best_c = m, float(t[i:i + k].mean())
+    return (best_c, max(best, 0.0)) if best >= 0 else (P, 0.0)
+
+
 def story_edit(args, main: Path, out: Path, cdir: Path, W, H, D, P, font, venc):
     """Flash-forward hook (+ rewind) at the start and a slow-motion instant replay after the peak."""
     fps = args.fps
     segs = []  # (video filters, audio filters, duration, label)
+    hot, hot_motion = best_action_window(main, P, D)
+    replay = args.replay and hot_motion >= 2.0   # only replay real on-screen action, never maps/menus/black
+    if args.replay and not replay:
+        log("  replay skipped: not enough on-screen action around the moment")
     if args.flash:
-        a, b = P - 0.5, P + 0.7
+        a, b = hot - 0.6, hot + 0.6   # the most visually active ~1 s near the peak, not just the loudest
         segs.append((f"trim={a:.3f}:{b:.3f},setpts=PTS-STARTPTS",
                      f"atrim={a:.3f}:{b:.3f},asetpts=PTS-STARTPTS", b - a, "flash"))
         segs.append((f"trim={a:.3f}:{b:.3f},setpts=PTS-STARTPTS,reverse,setpts=0.5*PTS,fps={fps},"
                      f"noise=alls=28:allf=t,eq=saturation=0.25:contrast=1.2",
                      f"atrim={a:.3f}:{b:.3f},asetpts=PTS-STARTPTS,areverse,atempo=2.0,volume=0.5",
                      (b - a) / 2, "rewind"))
-    rp = min(P + 1.6, D - 0.6) if args.replay else D
+    rp = min(max(P, hot) + 1.2, D - 0.6) if replay else D
     segs.append((f"trim=0:{rp:.3f},setpts=PTS-STARTPTS", f"atrim=0:{rp:.3f},asetpts=PTS-STARTPTS", rp, "mainA"))
-    if args.replay:
-        a, b = max(0.0, P - 0.9), P + 0.9
+    if replay:
+        a, b = max(0.0, hot - 0.6), hot + 0.6   # short: 1.2 s of action -> 2.4 s slow-mo
         zw = int(W * 1.18) // 2 * 2
         segs.append((f"trim={a:.3f}:{b:.3f},setpts=2.0*(PTS-STARTPTS),fps={fps},scale={zw}:-2,crop={W}:{H},"
                      f"vignette=angle=PI/3.5",
@@ -1172,12 +1249,13 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
 
     log("Step 1/4  analysing audio + scenes ...")
     if info["has_audio"]:
-        loud, bright = analyze_audio(src, dur)
+        loud, bright, boom = analyze_audio(src, dur)
     else:
         k = int(dur / HOP)
         loud, bright = np.full(k, -60, np.float32), np.zeros(k, np.float32)
+        boom = np.full(k, -90, np.float32)
     scenes = analyze_scenes(src, len(loud), args.fast)
-    score, silent = excitement_curve(loud, bright, scenes)
+    score, silent = excitement_curve(loud, bright, scenes, boom)
     if center is not None:
         # trust the timestamp: strongly prefer the action right around it
         t = np.arange(len(score)) * HOP
@@ -1198,7 +1276,7 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
         log("Step 3/4  (skipped transcription)")
     if args.motion_check:
         for c in cands:
-            apply_motion(c, motion_level(src, c.peak - MOTION_BEFORE, MOTION_BEFORE + MOTION_AFTER), offset)
+            apply_gameplay(c, gameplay_stats(src, c.peak - MOTION_BEFORE, MOTION_BEFORE + MOTION_AFTER), offset)
     cands.sort(key=lambda c: c.score, reverse=True)
     final: list[Clip] = []
     for c in cands:
@@ -1260,8 +1338,10 @@ def main(argv=None):
                     help="don't rank down moments where the picture is mostly still (maps, menus, pause screens)")
     ap.add_argument("--no-flash", dest="flash", action="store_false",
                     help="turn off the flash-forward hook (1s of the big moment + rewind at the start)")
-    ap.add_argument("--no-replay", dest="replay", action="store_false",
-                    help="turn off the slow-motion instant replay after the big moment")
+    ap.add_argument("--replay", dest="replay", action="store_true",
+                    help="add a short slow-motion REPLAY after the big moment (only used when there is real "
+                         "on-screen action there). Off by default")
+    ap.add_argument("--no-replay", dest="replay", action="store_false", help=argparse.SUPPRESS)
     ap.add_argument("--no-memes", dest="memes", action="store_false",
                     help="turn off meme sounds + text stickers (vine boom, sad trombone, air horn, LMAOOO)")
     ap.add_argument("--outro", default=None, help="outro text spoken + shown at the end, e.g. 'Follow for more!'")
