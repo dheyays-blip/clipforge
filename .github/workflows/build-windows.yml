@@ -62,6 +62,25 @@ jobs:
           if ($fullExit -ne 0) { throw "full scan (youtube mode) failed" }
           if (@(Get-ChildItem ci_out3 -Filter "clip_*.mp4").Count -lt 2) { throw "smart scan made too few clips" }
           if (@(Get-ChildItem ci_out4 -Filter "clip_*.mp4").Count -lt 2) { throw "youtube mode made too few clips" }
+          # motion check: the LOUDEST moment is over a frozen frame (like a map/menu), a quieter one has motion.
+          # Both full scan and Smart scan must pick the moving one (peak after 1:40).
+          ./ffmpeg.exe -y -v error -f lavfi -i "testsrc2=s=1280x720:r=30:d=60" -f lavfi -i "testsrc2=s=1280x720:r=30:d=1" -f lavfi -i "testsrc2=s=1280x720:r=30:d=60" -f lavfi -i "anoisesrc=d=150:a=0.02" -f lavfi -i "anoisesrc=d=6:a=0.9:c=pink" -f lavfi -i "sine=f=900:d=2,volume=2" -filter_complex "[1:v]tpad=stop_mode=clone:stop_duration=29[frz];[0:v][frz][2:v]concat=n=3:v=1:a=0[v];[4:a]adelay=70000|70000[b1];[5:a]adelay=120000|120000[b2];[3:a][b1][b2]amix=inputs=3:duration=first:normalize=0[a]" -map "[v]" -map "[a]" -c:v libx264 -preset ultrafast -c:a aac -t 150 still_vs_motion.mp4
+          python clipforge.py still_vs_motion.mp4 -n 1 --length 20 --no-captions --commentary off --no-flash --no-replay --preset ultrafast -o ci_motion_full
+          if ($LASTEXITCODE -ne 0) { throw "motion test (full scan) failed to run" }
+          $pf = (Get-Content ci_motion_full/clips.json -Raw | ConvertFrom-Json)[0].start
+          Write-Host "full scan picked start=$pf"
+          if ($pf -lt 90) { throw "full scan picked the frozen-frame moment ($pf)" }
+          New-Item -ItemType Directory -Force -Path srvm | Out-Null
+          ./ffmpeg.exe -y -v error -i still_vs_motion.mp4 -map 0:v -map 0:a -c:v libx264 -preset ultrafast -s 640x360 -c:a aac -f hls -hls_time 4 -hls_playlist_type vod -master_pl_name master.m3u8 -var_stream_map "v:0,agroup:aud a:0,agroup:aud,name:audio_only" -hls_segment_filename "srvm/%v_%03d.ts" "srvm/%v.m3u8"
+          $srv2 = Start-Process python -ArgumentList "-m","http.server","8766" -WorkingDirectory srvm -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 3
+          python clipforge.py "http://127.0.0.1:8766/master.m3u8" --mode twitch -n 1 --length 20 --no-captions --commentary off --no-flash --no-replay --preset ultrafast -o ci_motion_smart
+          $sx = $LASTEXITCODE
+          Stop-Process -Id $srv2.Id -Force
+          if ($sx -ne 0) { throw "motion test (smart scan) failed to run" }
+          $ps = (Get-Content ci_motion_smart/clips.json -Raw | ConvertFrom-Json)[0].start
+          Write-Host "smart scan picked start=$ps"
+          if ($ps -lt 90) { throw "smart scan picked the frozen-frame moment ($ps)" }
           $c1 = @(Get-ChildItem ci_out1 -Filter "clip_*.mp4").Count
           $c2 = @(Get-ChildItem ci_out2 -Filter "clip_*.mp4").Count
           $f2 = @(Get-ChildItem ci_out2 -Filter "FINAL_*.mp4").Count

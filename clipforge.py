@@ -245,6 +245,41 @@ def fetch_input(src: str, workdir: Path, start=None, end=None, quality="720") ->
     return str(out), offset
 
 
+MOTION_BEFORE, MOTION_AFTER = 6.0, 4.0   # window around a peak that must actually show something moving
+
+
+def motion_level(path: str, start: float | None = None, dur: float | None = None) -> float | None:
+    """Average frame-to-frame change (signalstats YDIF, 0-255) at 5 fps / 160 px.
+    Static maps, menus, loading and pause screens score ~0-1; real gameplay is usually 3+."""
+    cmd = [FFMPEG, "-v", "error"]
+    if start is not None:
+        cmd += ["-ss", f"{max(0.0, start):.3f}"]
+    if dur is not None:
+        cmd += ["-t", f"{dur:.3f}"]
+    cmd += ["-i", path, "-an", "-sn", "-vf",
+            "fps=5,scale=160:-2,signalstats,metadata=print:key=lavfi.signalstats.YDIF:file=-",
+            "-f", "null", "-"]
+    p = subprocess.run(**NOWIN, args=cmd, capture_output=True, text=True, errors="replace")
+    vals = [float(m) for m in re.findall(r"lavfi\.signalstats\.YDIF=([\d.]+)", p.stdout)][1:]
+    return float(np.mean(vals)) if vals else None
+
+
+def motion_penalty(ydif: float | None) -> float:
+    """0 for moving footage, up to -2.5 for a frozen picture (map / menu / pause screen)."""
+    if ydif is None:
+        return 0.0
+    return -2.5 * max(0.0, 1.0 - ydif / 2.0)
+
+
+def apply_motion(c, ydif, offset=0.0):
+    pen = motion_penalty(ydif)
+    c.score += pen
+    c.motion = ydif
+    if pen < -0.5:
+        log(f"  motion check {fmt_time(offset + c.peak).split('.')[0]}: picture mostly still "
+            f"(map/menu?) -> ranked down")
+
+
 def pick_mode(args, src: str) -> str:
     """'smart' (audio-first, for long Twitch/Kick streams) or 'full' (download + scan, for short videos)."""
     if args.mode in ("smart", "twitch"):
@@ -266,6 +301,32 @@ def pick_mode(args, src: str) -> str:
     log(f"Mode: auto -> {'Smart scan (long stream)' if smart else 'full scan (short video)'}"
         + (f", {fmt_time(span).split('.')[0]} to scan" if span > 0 else ""))
     return "smart" if smart else "full"
+
+
+def preview_motion(src: str, t: float, workdir: Path) -> float | None:
+    """Download a ~10 s lowest-quality video snippet around t and measure how much the picture moves."""
+    import yt_dlp
+    from yt_dlp.utils import download_range_func
+    out = workdir / f"motion_{int(t * 10)}"
+    a, b = max(0.0, t - MOTION_BEFORE), t + MOTION_AFTER
+    opts = {"format": "worstvideo[vcodec!=none]/worst[vcodec!=none]/worst",
+            "outtmpl": str(out) + ".%(ext)s", "quiet": True, "noprogress": True,
+            "download_ranges": download_range_func(None, [(a, b)])}
+    if os.path.isabs(FFMPEG):
+        opts["ffmpeg_location"] = str(Path(FFMPEG).parent)
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([src])
+        files = [f for f in workdir.glob(out.name + ".*") if not f.name.endswith((".part", ".ytdl"))]
+        if not files:
+            return None
+        v = motion_level(str(files[0]))
+        for f in workdir.glob(out.name + ".*"):
+            f.unlink(missing_ok=True)
+        return v
+    except Exception as e:  # never let the preview break a run
+        log(f"  (motion preview skipped at {fmt_time(t).split('.')[0]}: {type(e).__name__})")
+        return None
 
 
 def smart_scan(args, tr, src: str, workdir: Path, start=None, end=None) -> list[float]:
@@ -303,7 +364,7 @@ def smart_scan(args, tr, src: str, workdir: Path, start=None, end=None) -> list[
     dur = probe(audio)["duration"]
     loud, bright = analyze_audio(audio, dur)
     score, silent = excitement_curve(loud, bright, None)
-    n_cand = args.num * 4 if tr else args.num
+    n_cand = args.num * 4 if tr else args.num * 3
     cands = pick_moments(score, dur, n_cand, args.length, gap=20.0)
     if tr:
         log(f"  checking what was said in the top {len(cands)} moments ...")
@@ -312,6 +373,12 @@ def smart_scan(args, tr, src: str, workdir: Path, start=None, end=None) -> list[
             enrich_with_transcript(c, tr, audio, dur, args.min_len, args.max_len, workdir)
         print()
     cands.sort(key=lambda c: c.score, reverse=True)
+    if args.motion_check:
+        probe_n = min(len(cands), max(args.num * 2, args.num + 3))
+        log(f"  checking the picture moves in the top {probe_n} moments (tiny 160p previews) ...")
+        for c in cands[:probe_n]:
+            apply_motion(c, preview_motion(src, s0 + c.peak, workdir), s0)
+        cands.sort(key=lambda c: c.score, reverse=True)
     chosen = []
     for c in cands:
         if all(abs(c.peak - o.peak) > args.length for o in chosen):
@@ -428,6 +495,7 @@ class Clip:
     words: list = field(default_factory=list)      # (start, end, word) absolute seconds
     segments: list = field(default_factory=list)   # (start, end, text) absolute seconds
     hype_hits: list = field(default_factory=list)
+    motion: float | None = None
 
     @property
     def dur(self):
@@ -1115,7 +1183,7 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
         t = np.arange(len(score)) * HOP
         score = score + 3.0 * np.exp(-0.5 * ((t - (center - offset + shift)) / 20) ** 2)
 
-    n_cand = n * 3 if tr else n
+    n_cand = n * 3
     log(f"Step 2/4  finding the best moment(s) ...")
     cands = pick_moments(score, dur, n_cand, length)
     for c in cands:
@@ -1128,6 +1196,9 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
         print()
     else:
         log("Step 3/4  (skipped transcription)")
+    if args.motion_check:
+        for c in cands:
+            apply_motion(c, motion_level(src, c.peak - MOTION_BEFORE, MOTION_BEFORE + MOTION_AFTER), offset)
     cands.sort(key=lambda c: c.score, reverse=True)
     final: list[Clip] = []
     for c in cands:
@@ -1185,6 +1256,8 @@ def main(argv=None):
                     help="'auto' = mysterious narrator: hook at the start, 'Wait for it...' + whoosh before the big "
                          "moment, boom on it, reaction line after. Or your own: 'opener | tease | after'. Default off")
     ap.add_argument("--sfx-volume", type=float, default=0.55)
+    ap.add_argument("--no-motion-check", dest="motion_check", action="store_false",
+                    help="don't rank down moments where the picture is mostly still (maps, menus, pause screens)")
     ap.add_argument("--no-flash", dest="flash", action="store_false",
                     help="turn off the flash-forward hook (1s of the big moment + rewind at the start)")
     ap.add_argument("--no-replay", dest="replay", action="store_false",

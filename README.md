@@ -97,6 +97,7 @@ python clipforge.py "https://www.twitch.tv/videos/123456789" -n 8
 | `--music file_or_folder` | or your own music (random track per clip from a folder) |
 | `--commentary auto` | mysterious narrator: hook, "Wait for it..." + whoosh + darkened edges before the moment, boom on it, reaction line after. Or your own: `"opener \| tease \| after"` |
 | `--no-flash` / `--no-replay` / `--no-memes` | turn off the flash-forward hook, the slow-mo instant replay, or meme sounds + stickers (all on by default) |
+| `--no-motion-check` | keep moments even if the picture is still (by default maps, menus and pause screens are ranked down; Smart scan checks this with tiny 160p previews) |
 | `--no-censor` | show swear words in captions (default hides them: `F**K`) |
 | `--voiceover auto\|off\|"your text"` | voiceover hook |
 | `--voice` | any edge-tts voice, e.g. `en-US-AriaNeural`, `hi-IN-MadhurNeural` |

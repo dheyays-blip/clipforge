@@ -144,6 +144,10 @@ class App(tk.Tk):
                         "air horn on LET'S GO, LMAOOO on laughs", variable=self.memes).grid(
             row=row, column=1, sticky="w")
         row += 1
+        self.motion = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f, text="Skip still screens: rank down moments over maps, menus or pause screens",
+                        variable=self.motion).grid(row=row, column=1, sticky="w")
+        row += 1
         self.censor = tk.BooleanVar(value=True)
         ttk.Checkbutton(f, text="Hide swear words in captions (F**K) - safer for YouTube",
                         variable=self.censor).grid(row=row, column=1, sticky="w")
@@ -210,6 +214,8 @@ class App(tk.Tk):
             cmd += ["--no-replay"]
         if not self.memes.get():
             cmd += ["--no-memes"]
+        if not self.motion.get():
+            cmd += ["--no-motion-check"]
         if not self.captions.get():
             cmd += ["--no-captions"]
         self.btn.config(state="disabled")
