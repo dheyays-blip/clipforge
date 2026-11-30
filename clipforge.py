@@ -245,7 +245,7 @@ def fetch_input(src: str, workdir: Path, start=None, end=None, quality="720") ->
     return str(out), offset
 
 
-MOTION_BEFORE, MOTION_AFTER = 6.0, 4.0   # window around a peak that must actually show something moving
+MOTION_BEFORE, MOTION_AFTER = 8.0, 6.0   # roughly the clip itself, not just the peak second   # window around a peak that must actually show something moving
 
 
 def _signal_frames(path: str, vf: str, start=None, dur=None) -> list[dict]:
@@ -284,8 +284,22 @@ def gameplay_stats(path: str, start: float | None = None, dur: float | None = No
                                  "[b]crop=iw:ih*0.08:0:ih-ih*0.08[b2];[t2][b2]vstack", start, dur)
     bmax = np.array([f.get("YMAX", 255.0) for f in bands]) if bands else np.array([255.0])
     letterbox = float(np.mean(bmax < 28)) if float(np.mean(yavg)) > 30 else 0.0
+    # calibrated on real GTA streams (96 px, 4 fps): gameplay camera moving ~27-37, maps 6-16, menus ~6,
+    # credits ~9, static cutscene shots ~1; maps/menus/browser are also flat or very bright
+    sf = screen_frames(path, start, dur)
+    if sf:
+        action = float(np.mean([f["diff"] >= 15 for f in sf]))
+        ui = float(np.mean([(f["flat"] > 0.3) or (f["bright"] > 170 and f["diff"] < 15) for f in sf]))
+        run_, longest = 0, 0
+        for f in sf:   # longest stretch with no real camera movement
+            run_ = run_ + 1 if f["diff"] < 15 else 0
+            longest = max(longest, run_)
+        dead = longest / 4.0
+    else:
+        action, ui, dead = 0.5, 0.0, 0.0
     # calibrated on real GTA streams (5 fps, 160 px): map/menu screens ~0-5, gameplay ~15-50
-    return {"ydif": float(ydif.mean()), "still": float(np.mean(ydif < 3.0)),
+    return {"action": action, "ui": ui, "dead_s": dead,
+            "ydif": float(ydif.mean()), "still": float(np.mean(ydif < 3.0)),
             "black": float(np.mean(yavg < 22)), "letterbox": letterbox}
 
 
@@ -338,7 +352,15 @@ def detect_facecam(path: str, start: float | None = None, dur: float | None = No
     if not good:
         return None
     # two cams (streamer + guest)? the main streamer's cam is the bigger one
-    best = max(good, key=lambda g: (float(np.median([x[2] for x in g])), len(g)))
+    def edge_score(g):
+        cx = float(np.median([x[0] + x[2] / 2 for x in g]))
+        cy = float(np.median([x[1] + x[3] / 2 for x in g]))
+        at_edge = cx < 0.28 or cx > 0.72 or cy > 0.68
+        return float(np.median([x[2] for x in g])) * (1.0 if at_edge else 0.25)
+    best = max(good, key=lambda g: (edge_score(g), len(g)))
+    cx = float(np.median([x[0] + x[2] / 2 for x in best]))
+    if 0.28 <= cx <= 0.72 and float(np.median([x[1] + x[3] / 2 for x in best])) <= 0.68:
+        return None   # only a centred face: probably a video/TikTok being watched, not the streamer's cam
     fx, fy, fw, fh = (float(np.median([g[k] for g in best])) for k in range(4))
     if fw * fh > 0.08:           # face fills the screen = IRL / full-cam stream, not an overlay
         return None
@@ -349,16 +371,44 @@ def detect_facecam(path: str, start: float | None = None, dur: float | None = No
     return f"{bx:.3f}:{by:.3f}:{bw:.3f}:{bh:.3f}"
 
 
+def screen_frames(path: str, start: float | None = None, dur: float | None = None, fps: float = 4.0):
+    """Tiny grey frames (96x54) -> per frame: motion (mean abs diff), flat (share of 8x8 blocks with almost no
+    texture: maps, menus, browser/Discord UI, loading art) and brightness."""
+    cmd = [FFMPEG, "-v", "error"]
+    if start is not None:
+        cmd += ["-ss", f"{max(0.0, start):.3f}"]
+    if dur is not None:
+        cmd += ["-t", f"{dur:.3f}"]
+    cmd += ["-i", path, "-an", "-sn", "-vf", f"fps={fps},scale=96:54,format=gray", "-f", "rawvideo", "-"]
+    raw = subprocess.run(**NOWIN, args=cmd, capture_output=True).stdout
+    n = len(raw) // (96 * 54)
+    if n < 2:
+        return []
+    fr = np.frombuffer(raw[:n * 96 * 54], np.uint8).reshape(n, 54, 96).astype(np.float32)
+    out = []
+    for i in range(n):
+        blocks = fr[i, :48, :96].reshape(6, 8, 12, 8).swapaxes(1, 2).reshape(72, 64)
+        flat = float(np.mean(blocks.std(axis=1) < 3.0))
+        diff = float(np.abs(fr[i] - fr[i - 1]).mean()) if i else 0.0
+        out.append({"t": i / fps, "diff": diff, "flat": flat, "bright": float(fr[i].mean())})
+    return out[1:]
+
+
 def gameplay_factor(st: dict | None) -> tuple[float, str]:
-    """0.1 (nothing happening) .. 1.1 (lots of action). Unknown -> 1 (no change)."""
+    """0.1 (nothing happening) .. 1.15 (camera moving the whole time). Unknown -> 1 (no change)."""
     if not st:
         return 1.0, ""
-    g = 0.2 + 0.9 * min(st["ydif"] / 12.0, 1.0)
+    g = 0.15 + 1.0 * st.get("action", min(st["ydif"] / 12.0, 1.0))
     why = ""
     if st["black"] > 0.5:
         g, why = min(g, 0.12), "black / loading screen"
-    elif st["still"] > 0.6:
-        why = "still picture (map / menu / pause?)"
+    elif st.get("ui", 0) > 0.4:
+        g, why = g * 0.4, "map / menu / browser screen"
+    elif st.get("action", 1) < 0.35:
+        why = "barely any action on screen (map, loading art, standing around?)"
+    if st.get("dead_s", 0) > 4.0:
+        g *= 0.6
+        why = why or f"{st['dead_s']:.0f}s with nothing moving"
     if st["letterbox"] > 0.6:
         g *= 0.5
         why = why or "cutscene (black bars)"
@@ -402,6 +452,8 @@ def heatmap_moments(meta: dict, n: int, length: float, start=None, end=None) -> 
             continue
         if t < max(20.0, 0.02 * total):   # everyone watches the first seconds - not a real peak
             continue
+        if t < min(1200.0, 0.1 * total):  # stream intros: just chatting / reacting to other videos
+            v *= 0.6
         pts.append((t, v))
     if not pts:
         return []
@@ -479,6 +531,7 @@ def viewer_moments(meta: dict, mentions: list, n: int, length: float, start=None
     combo = (H + 0.6 * C) if hm else C
     lo = int(max(20.0, 0.02 * total))
     combo[:lo] = 0
+    combo[:int(min(1200.0, 0.1 * total))] *= 0.6   # stream intros: just chatting / reacting to other videos
     if start is not None:
         combo[:int(start)] = 0
     if end is not None:
@@ -912,14 +965,23 @@ def enrich_with_transcript(clip: Clip, tr: Transcriber, src, duration, min_len, 
         clip.score -= 4.0
         clip.hype_hits = clip.hype_hits + ["drug talk (skipped)"]
     # crashout = dense swearing / laughing / yelling around the moment, not one word
-    near = [w.lower() for a, _, w in words if clip.peak - 10 <= a <= clip.peak + 5]
-    rage = sum(1 for w in near if re.search(r"fuck|shit|bitch|damn|hell|bro+|what+|no+o\b|ha(ha)+|lmao|why", w))
+    rage = crashout_count(words, clip.peak)
     if rage >= 4:
-        clip.score += 0.35 * min(rage, 10)
+        clip.score += 0.35 * min(rage, 8)
         clip.hype_hits = clip.hype_hits + [f"crashout x{rage}"]
     # almost nobody talking = usually game music, credits or a cutscene, not a streamer moment
     if wps < 0.7:
         clip.score -= 1.5
+
+
+def crashout_count(words, peak: float) -> int:
+    """How many DIFFERENT exclamations / swears (+ laughs) around the moment. 'bro bro bro' counts once."""
+    near = [re.sub(r"[^a-z']", "", w.lower()) for a, _, w in words if peak - 10 <= a <= peak + 5]
+    excl = {re.sub(r"(.)\1{2,}", r"\1\1", w) for w in near
+            if re.fullmatch(r"(fuck\w*|shit\w*|bitch\w*|damn\w*|hell|wh?at+|why+|no{2,}|nah+|stop+|yo+|"
+                            r"bruh+|oh+|god|omg|wait+|help+|run+|dude)", w)}
+    laughs = sum(1 for w in near if re.fullmatch(r"(ha){2,}h?|lmf?ao+|lol+|hehe+", w))
+    return len(excl) + min(laughs, 3)
 
 
 SWEARS = ["motherfucker", "motherfucking", "fucking", "fucked", "fucker", "fuck", "shit", "bullshit",
@@ -973,23 +1035,40 @@ def find_memes(words, start, D, avoid=(), max_events=2, gap=5.0):
     return out
 
 
+SOURCE_INFO = {"who": "", "game": ""}   # filled from the link's metadata (channel, game)
+
+
+def detect_game(title: str) -> str:
+    t = (title or "").lower()
+    for key, name in (("gta 6", "GTA 6"), ("gta vi", "GTA 6"), ("gta6", "GTA 6"), ("gta 5", "GTA 5"),
+                      ("gta", "GTA"), ("minecraft", "MINECRAFT"), ("fortnite", "FORTNITE"), ("valorant", "VALORANT"),
+                      ("roblox", "ROBLOX"), ("warzone", "WARZONE"), ("cs2", "CS2"), ("elden ring", "ELDEN RING"),
+                      ("fifa", "FC"), ("ea fc", "FC"), ("rocket league", "ROCKET LEAGUE"), ("among us", "AMONG US")):
+        if key in t:
+            return name
+    return ""
+
+
 def make_title(clip: Clip, idx: int) -> str:
-    """Title = the strongest line actually said around the moment. No line worth quoting -> no title
-    (a wrong generic title like 'CLUTCH MOMENT' on a fail is worse than none)."""
+    """Title = the strongest line actually said around the moment. If nothing worth quoting was said, a neutral
+    descriptive title (channel + game) - never a random hype line like 'CLUTCH MOMENT' on a fail."""
     best, best_s = None, -1.0
     for a, b, txt in clip.segments:
         words = txt.split()
-        if not 2 <= len(words) <= 8:
+        if not 3 <= len(words) <= 9:
             continue
         sc, _ = hype_score(txt)
         sc += 0.5 * txt.count("!") + 0.3 * txt.count("?")
         sc -= 0.08 * abs((a + b) / 2 - clip.peak)       # prefer what was said right at the moment
         if sc > best_s:
             best, best_s = txt, sc
-    if best and best_s >= 0.6:
+    if best and best_s >= 0.3:
         t = re.sub(r"[^\w' ?!]", "", best).strip().upper()
         return f'"{t}"'
-    return ""
+    who, game = SOURCE_INFO["who"].upper(), SOURCE_INFO["game"]
+    if who and game:
+        return f"{who} IN {game}"
+    return who or game or ""
 
 
 # ----------------------------------------------------------------------------- voice
@@ -1555,7 +1634,7 @@ def write_post_kit(out: Path, title: str, c, offset: float, src: str, meta: dict
         body += ["", "CREDIT:", f"🎥 {who} on {site}" if site else f"🎥 {who}"]
     if link:
         body += [f"Full stream/video: {link}"]
-    out.with_suffix(".txt").write_text("\n".join(body) + "\n", encoding="utf-8")
+    out.with_suffix(".txt").write_text("\n".join(body) + "\n", encoding="utf-8-sig")
 
 
 def make_review_sheet(out: Path):
@@ -1589,7 +1668,8 @@ def build_finals(clips_out: list[Path], durs: list[float], platforms: list[str],
     return finals
 
 
-def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, center, first_idx, shift=8.0):
+def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, center, first_idx, shift=8.0,
+                bias_w=3.0, bias_sig=20.0):
     src, offset = fetch_input(src_in, workdir, start_s, end_s, args.quality)
     info = probe(src)
     if not info["has_video"]:
@@ -1613,9 +1693,9 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
     if center is not None:
         # trust the timestamp: strongly prefer the action right around it
         t = np.arange(len(score)) * HOP
-        score = score + 3.0 * np.exp(-0.5 * ((t - (center - offset + shift)) / 20) ** 2)
+        score = score + bias_w * np.exp(-0.5 * ((t - (center - offset + shift)) / bias_sig) ** 2)
 
-    n_cand = n * 3
+    n_cand = n * 3 if dur < 90 else n * 6   # long window (e.g. a whole 'Most replayed' segment): look wider
     log(f"Step 2/4  finding the best moment(s) ...")
     cands = pick_moments(score, dur, n_cand, length)
     for c in cands:
@@ -1820,20 +1900,29 @@ def main(argv=None):
         font = pick_font(args.font)
 
         is_url = bool(re.match(r"^https?://", src_in))
+        if is_url:
+            try:
+                _m = fetch_meta(src_in)
+                SOURCE_INFO["who"] = (_m.get("uploader") or _m.get("channel") or "")[:24]
+                SOURCE_INFO["game"] = detect_game(_m.get("title") or "")
+            except Exception:
+                pass
         if moments:
             log(f"Moment mode: {len(moments)} timestamp(s) -> 1 clip each, downloading only "
                 f"{args.before:.0f}s before / {args.after:.0f}s after each one")
-            jobs = [(max(0.0, m - args.before), m + args.after, 1, m, 8.0) for m in moments]
+            jobs = [(max(0.0, m - args.before), m + args.after, 1, m, 8.0, 3.0, 20.0) for m in moments]
         elif is_url and args.heatmap and (hm := viewer_moments(
                 fetch_meta(src_in), comment_mentions(src_in, fetch_meta(src_in)) if args.comments else [],
                 args.num, args.length, parse_time(args.start), parse_time(args.end))):
             total = float(fetch_meta(src_in).get("duration") or 0)
             w = max(total / 100.0, 10.0)   # YouTube splits the graph into ~100 parts
-            b, a = min(60.0, max(args.length * 0.8 + 8, w * 0.7)), min(60.0, max(args.length * 0.6 + 8, w * 0.7))
+            # the highlight can be anywhere inside a graph segment (~3 min on a 5 h stream):
+            # take the whole segment + margin and let hype x gameplay pick the best part inside it
+            b = a = min(120.0, max(args.length * 0.8 + 8, w / 2 + 12))
             log("Viewers' best moments (Most replayed + comment timestamps): " +
                 ", ".join(f"{fmt_time(t).split('.')[0]} ({v:.0%})" for t, v in hm))
             log(f"Downloading only ~{b + a:.0f}s of video around each of {len(hm)} moments")
-            jobs = [(max(0.0, t - b), t + a, 1, t, 0.0) for t, _ in hm]
+            jobs = [(max(0.0, t - b), t + a, 1, t, 0.0, 1.0, max(20.0, w / 2)) for t, _ in hm]
         elif is_url and pick_mode(args, src_in) == "smart":
             found = smart_scan(args, tr, src_in, workdir, parse_time(args.start), parse_time(args.end))
             if not found:
@@ -1841,19 +1930,20 @@ def main(argv=None):
             # we know exactly where each peak is -> grab just enough video around it
             b, a = args.length * 0.8 + 8, args.length * 0.5 + 8
             log(f"Smart scan: downloading only ~{b + a:.0f}s of video around each of {len(found)} moments")
-            jobs = [(max(0.0, m - b), m + a, 1, m, 0.0) for m in found]
+            jobs = [(max(0.0, m - b), m + a, 1, m, 0.0, 3.0, 20.0) for m in found]
         else:
-            jobs = [(parse_time(args.start), parse_time(args.end), args.num, None, 8.0)]
+            jobs = [(parse_time(args.start), parse_time(args.end), args.num, None, 8.0, 3.0, 20.0)]
 
         outputs, durs, report = [], [], []
-        for ji, (js, je, n, center, shift) in enumerate(jobs, 1):
+        for ji, (js, je, n, center, shift, bias_w, bias_sig) in enumerate(jobs, 1):
             if center is not None:
                 log(f"=== Moment {ji}/{len(jobs)} at {fmt_time(center)} ===")
             jdir = Path(tempfile.mkdtemp(prefix="job_", dir=workdir))
             try:
                 for out, title, c, offset, rank in process_job(args, tr, font, src_in, jdir, outdir,
                                                                js, je, n, center, len(outputs) + 1,
-                                                               shift=shift):
+                                                               shift=shift, bias_w=bias_w,
+                                                               bias_sig=bias_sig):
                     outputs.append(out)
                     durs.append(probe(str(out))["duration"])
                     try:

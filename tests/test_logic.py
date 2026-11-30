@@ -41,6 +41,21 @@ def test_chat_replay_parsing():
     assert len(times) == 350 and 294 <= c.smooth(rate, 3.0).argmax() * c.HOP <= 304
 
 
+def test_crashout_needs_different_words():
+    w = lambda seq: [(10 + i * 0.3, 10.2 + i * 0.3, x) for i, x in enumerate(seq)]
+    assert c.crashout_count(w(["bro"] * 8), 11) < 4                        # filler repeated
+    assert c.crashout_count(w("what the fuck no no no why bro stop".split()), 11) >= 4  # real rage
+    assert c.crashout_count(w(["hahaha", "lmao", "bro", "what"]), 11) >= 3
+
+
+def test_titles_never_generic():
+    seg = lambda t: c.Clip(start=0, end=20, peak=10, score=1, segments=[(9, 11, t)])
+    assert c.make_title(seg("NO WAY BRO WHAT IS THAT!"), 1).startswith('"')
+    c.SOURCE_INFO.update(who="IShowSpeed", game="GTA 6")
+    assert c.make_title(seg("um"), 1) == "ISHOWSPEED IN GTA 6"
+    assert "CLUTCH" not in c.make_title(seg("um"), 1)
+
+
 def test_censor():
     assert c.censor("WHAT THE FUCK") == "WHAT THE F**K"
     assert c.censor("assassin class") == "assassin class"
