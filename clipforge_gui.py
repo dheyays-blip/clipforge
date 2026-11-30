@@ -104,9 +104,10 @@ class App(tk.Tk):
 
         header("3. Style")
         add("Clip length (sec)", "length", "20")
-        add("Layout", "layout", "crop", widget="combo",
-            values=["crop", "stack", "blur", "landscape (wide - NOT for Shorts/Reels/Snap)"])
-        add("Facecam box (stack only) x:y:w:h", "facecam", "0.75:0:0.25:0.3")
+        add("Layout", "layout", "auto (stack if a facecam is found, else crop)", widget="combo",
+            values=["auto (stack if a facecam is found, else crop)", "crop", "stack", "blur",
+                    "landscape (wide - NOT for Shorts/Reels/Snap)"])
+        add("Facecam box (empty = auto-detect)", "facecam", "")
         add("Caption colour", "caption_color", "yellow", widget="combo",
             values=["yellow", "green", "red", "cyan", "pink"])
         add("Commentary (story narrator)", "commentary", "off", widget="editcombo", values=["off", "auto"])
@@ -149,13 +150,17 @@ class App(tk.Tk):
         ttk.Checkbutton(f, text="Skip still screens: rank down moments over maps, menus or pause screens",
                         variable=self.motion).grid(row=row, column=1, sticky="w")
         row += 1
+        self.bleep = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f, text="Bleep swear words in the first 5 seconds (YouTube limits reach for early swearing)",
+                        variable=self.bleep).grid(row=row, column=1, sticky="w")
+        row += 1
         self.censor = tk.BooleanVar(value=True)
         ttk.Checkbutton(f, text="Hide swear words in captions (F**K) - safer for YouTube",
                         variable=self.censor).grid(row=row, column=1, sticky="w")
         row += 1
         self.load_settings()
 
-    SETTINGS = Path.home() / ".clipforge_settings_v3.json"
+    SETTINGS = Path.home() / ".clipforge_settings_v4.json"
 
     def load_settings(self):
         try:
@@ -163,9 +168,13 @@ class App(tk.Tk):
             if self.SETTINGS.exists():
                 data = json.loads(self.SETTINGS.read_text(encoding="utf-8"))
             else:   # carry over older settings (output folder etc.) but use the new cleaner defaults
-                old = self.SETTINGS.with_name(".clipforge_settings_v2.json")
-                data = json.loads(old.read_text(encoding="utf-8")) if old.exists() else {}
-                for k in ("commentary", "layout", "music"):
+                data = {}
+                for oldname in (".clipforge_settings_v3.json", ".clipforge_settings_v2.json"):
+                    old = self.SETTINGS.with_name(oldname)
+                    if old.exists():
+                        data = json.loads(old.read_text(encoding="utf-8"))
+                        break
+                for k in ("commentary", "layout", "music", "facecam"):
                     data.pop(k, None)
             for k, v in data.items():
                 if k in self.vars and k not in ("input", "moments"):
@@ -207,7 +216,7 @@ class App(tk.Tk):
         if v["end"]:
             cmd += ["--end", v["end"]]
         cmd += ["--quality", v["quality"]]
-        if v["layout"].startswith("stack"):
+        if v["layout"].startswith("stack") and v["facecam"].strip():
             cmd += ["--facecam", v["facecam"]]
         if v["outro"]:
             cmd += ["--outro", v["outro"]]
@@ -221,6 +230,8 @@ class App(tk.Tk):
             cmd += ["--replay"]
         if self.memes.get():
             cmd += ["--memes"]
+        if not self.bleep.get():
+            cmd += ["--no-bleep"]
         if not self.motion.get():
             cmd += ["--no-motion-check"]
         if not self.captions.get():

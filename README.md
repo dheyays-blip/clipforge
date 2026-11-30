@@ -44,7 +44,7 @@ python clipforge.py "https://www.twitch.tv/videos/2939504732" -m "3:00:35, 1:22:
 
 ## How moments are picked
 1. **Your timestamps** (or a link with `?t=`), if you give any.
-2. **YouTube "Most replayed"**: the parts real viewers rewatched most (used automatically when YouTube has the graph).
+2. **YouTube "Most replayed" + comment timestamps** ("12:10 bro crashed out"): where real viewers point (used automatically).
 3. Otherwise **Smart scan** (long videos) or a **full scan** (short videos), plus chat-replay spikes when the site has a chat replay.
 
 Each candidate is scored as **streamer hype x gameplay action**: crashouts (sustained yelling/laughing, dense swearing) and game events (explosions, crashes) count most; still maps/menus, black/loading screens and letterboxed cutscenes are ranked down.
@@ -108,6 +108,9 @@ python clipforge.py "https://www.twitch.tv/videos/123456789" -n 8
 | `--no-motion-check` | turn off the gameplay check. By default a moment's score is streamer hype x gameplay action: still maps/menus, black/loading screens and letterboxed cutscenes are ranked down, explosions/crashes (deep-bass hits) count extra. Smart scan checks the picture with tiny 160p previews |
 | `--memes` | add meme sounds + stickers (off by default) |
 | `--fixed-length` | always use `--length`; by default clips end ~1.5 s after the reaction dies down (8-35 s) |
+| `--layout auto` | default: stack if a facecam is found (auto-detected), else crop |
+| `--no-comments` | don't read YouTube comments for timestamps like "3:45 LMAO" |
+| `--no-bleep` | don't bleep swears in the first 5 s |
 | `--no-heatmap` | don't use YouTube's Most replayed graph |
 | `--keep-game-subs` | crop/stack: keep the bottom of the game picture (by default it's trimmed so the game's own subtitles don't show twice) |
 | `--no-censor` | show swear words in captions (default hides them: `F**K`) |

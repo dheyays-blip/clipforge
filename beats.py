@@ -276,3 +276,21 @@ def make_meme_track(duration: float, events: list, out: Path) -> Path:
         w.setframerate(SR)
         w.writeframes((buf.T * 32767).astype("<i2").tobytes())
     return out
+
+
+def make_beep_track(duration: float, intervals: list, out: Path) -> Path:
+    """Classic TV bleep (1 kHz tone) over each (start, end) interval."""
+    buf = np.zeros((2, int((duration + 1) * SR)))
+    for a, b in intervals:
+        d = max(0.12, b - a)
+        t = _t(d)
+        tone = 0.35 * np.sin(2 * np.pi * 1000 * t) * np.minimum(1, t / 0.005) * np.minimum(1, (d - t) / 0.005)
+        _place(buf, tone, max(0.0, a))
+    buf = buf[:, :int(duration * SR)]
+    out = Path(out).with_suffix(".wav")
+    with wave.open(str(out), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes((buf.T * 32767).astype("<i2").tobytes())
+    return out

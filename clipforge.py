@@ -294,6 +294,61 @@ def motion_level(path: str, start: float | None = None, dur: float | None = None
     return st["ydif"] if st else None
 
 
+def detect_facecam(path: str, start: float | None = None, dur: float | None = None, samples: int = 10):
+    """Find a streamer facecam overlay: a face that stays in the same small spot across frames.
+    Returns 'x:y:w:h' (fractions of the frame) for the whole webcam box, or None."""
+    try:
+        import cv2
+    except ImportError:
+        return None
+    info = probe(path)
+    d = dur if dur else info["duration"]
+    s0 = start or 0.0
+    cascades = [cv2.CascadeClassifier(cv2.data.haarcascades + n) for n in
+                ("haarcascade_frontalface_alt2.xml", "haarcascade_frontalface_default.xml",
+                 "haarcascade_profileface.xml")]
+    W = 1280
+    faces = []   # (x, y, w, h, frame_no) as fractions of the frame
+    for i in range(samples):
+        t = s0 + d * (i + 0.5) / samples
+        raw = subprocess.run(**NOWIN, args=[FFMPEG, "-v", "error", "-ss", f"{t:.2f}", "-i", path, "-frames:v", "1",
+                                             "-vf", f"scale={W}:-2,format=gray", "-f", "rawvideo", "-"],
+                             capture_output=True).stdout
+        if not raw:
+            continue
+        h = len(raw) // W
+        img = np.frombuffer(raw[:W * h], np.uint8).reshape(h, W)
+        for k, casc in enumerate(cascades):
+            for flip in ((False, True) if k == 2 else (False,)):   # profile cascade only sees one side
+                im = img[:, ::-1] if flip else img
+                for (x, y, w, hh) in casc.detectMultiScale(im, scaleFactor=1.1, minNeighbors=3, minSize=(16, 16)):
+                    if flip:
+                        x = W - x - w
+                    faces.append((x / W, y / h, w / W, hh / h, i))
+    if len(faces) < 2:
+        return None
+    # group detections that stay in the same spot; a facecam must show up in many frames
+    groups = []
+    for f in faces:
+        cx, cy = f[0] + f[2] / 2, f[1] + f[3] / 2
+        grp = [g for g in faces if abs(g[0] + g[2] / 2 - cx) < 0.04 and abs(g[1] + g[3] / 2 - cy) < 0.06]
+        groups.append(grp)
+    need = max(2, int(samples * 0.3))
+    good = [g for g in groups if len({x[4] for x in g}) >= need]
+    if not good:
+        return None
+    # two cams (streamer + guest)? the main streamer's cam is the bigger one
+    best = max(good, key=lambda g: (float(np.median([x[2] for x in g])), len(g)))
+    fx, fy, fw, fh = (float(np.median([g[k] for g in best])) for k in range(4))
+    if fw * fh > 0.08:           # face fills the screen = IRL / full-cam stream, not an overlay
+        return None
+    # webcam box ~ 3x the face width, face sits in the upper-middle of it
+    bw, bh = min(0.45, fw * 3.0), min(0.6, fh * 3.2)
+    bx = min(max(0.0, fx + fw / 2 - bw / 2), 1 - bw)
+    by = min(max(0.0, fy - bh * 0.30), 1 - bh)
+    return f"{bx:.3f}:{by:.3f}:{bw:.3f}:{bh:.3f}"
+
+
 def gameplay_factor(st: dict | None) -> tuple[float, str]:
     """0.1 (nothing happening) .. 1.1 (lots of action). Unknown -> 1 (no change)."""
     if not st:
@@ -363,6 +418,79 @@ def heatmap_moments(meta: dict, n: int, length: float, start=None, end=None) -> 
             out.append((t, v))
         if len(out) >= n:
             break
+    return sorted(out)
+
+
+TS_RE = re.compile(r"(?<![\d:])(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?![\d:])")
+
+
+def comment_mentions(src: str, meta: dict, max_comments: int = 300) -> list[tuple[float, float, str]]:
+    """Top YouTube comments like '3:45 LMAOOO' -> [(seconds, weight, text)]. Weight grows with likes.
+    Real clippers use these: viewers literally point at the best moments."""
+    if "youtube" not in (meta.get("extractor_key") or "").lower():
+        return []
+    try:
+        import yt_dlp
+        opts = {"quiet": True, "skip_download": True, "getcomments": True,
+                "extractor_args": {"youtube": {"max_comments": [str(max_comments), "all", "0", "0"],
+                                               "comment_sort": ["top"]}}}
+        log("  reading top comments for timestamps ...")
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(src, download=False) or {}
+        return parse_comment_mentions(info.get("comments") or [], float(meta.get("duration") or 0))
+    except Exception as e:
+        log(f"  (comments not available: {type(e).__name__})")
+        return []
+
+
+def parse_comment_mentions(comments: list, total: float) -> list[tuple[float, float, str]]:
+    out = []
+    for cm in comments:
+        text = str(cm.get("text") or "")
+        likes = float(cm.get("like_count") or 0)
+        for m in TS_RE.finditer(text):
+            h, mi, se = m.groups()
+            t = (int(h) * 3600 if h else 0) + int(mi) * 60 + int(se)
+            if 0 < t and (not total or t < total) and int(se) < 60:
+                out.append((float(t), 1.0 + float(np.log1p(likes)), text[:80]))
+    return out
+
+
+def viewer_moments(meta: dict, mentions: list, n: int, length: float, start=None, end=None):
+    """Combine YouTube 'Most replayed' with comment timestamps -> [(time, strength 0-1)]."""
+    total = float(meta.get("duration") or 0)
+    if not mentions or not total:
+        return heatmap_moments(meta, n, length, start, end)
+    T = int(total) + 1
+    H = np.zeros(T)
+    hm = meta.get("heatmap") or []
+    for h in hm:
+        try:
+            H[int(float(h["start_time"])):int(float(h["end_time"])) + 1] = float(h["value"])
+        except (KeyError, TypeError, ValueError):
+            pass
+    C = np.zeros(T)
+    for t, w, _ in mentions:
+        C[min(T - 1, int(t))] += w
+    k = np.exp(-0.5 * (np.arange(-20, 21) / 6.0) ** 2)
+    C = np.convolve(C, k / k.sum(), mode="same")
+    if C.max() > 0:
+        C = C / C.max()
+    combo = (H + 0.6 * C) if hm else C
+    lo = int(max(20.0, 0.02 * total))
+    combo[:lo] = 0
+    if start is not None:
+        combo[:int(start)] = 0
+    if end is not None:
+        combo[int(end):] = 0
+    seg_w = total / max(1, len(hm)) if hm else 0.0
+    gap = int(max(length * 1.5, 30.0, 2.5 * seg_w))
+    floor = (np.median(combo[combo > 0]) * 1.15) if (combo > 0).any() else 0
+    out, c = [], combo.copy()
+    while len(out) < n and c.max() > max(floor, 0.05):
+        i = int(c.argmax())
+        out.append((float(i), float(min(1.0, combo[i] / max(combo.max(), 1e-9)))))
+        c[max(0, i - gap):i + gap] = 0
     return sorted(out)
 
 
@@ -494,6 +622,7 @@ def smart_scan(args, tr, src: str, workdir: Path, start=None, end=None) -> list[
     audio = str(files[0])
     dur = probe(audio)["duration"]
     loud, bright, boom = analyze_audio(audio, dur)
+    LAST_BANDS_SCAN = LAST_BANDS
     score, silent = excitement_curve(loud, bright, None, boom)
     chat = chat_rate(src, meta, workdir, len(score), s0)
     if chat is not None:
@@ -506,6 +635,7 @@ def smart_scan(args, tr, src: str, workdir: Path, start=None, end=None) -> list[
             print(f"\r[clipforge]   {i}/{len(cands)}", end="", flush=True)
             enrich_with_transcript(c, tr, audio, dur, args.min_len, args.max_len, workdir)
         print()
+    alert_duplicates(cands, LAST_BANDS_SCAN, s0)
     cands.sort(key=lambda c: c.score, reverse=True)
     if args.motion_check:
         probe_n = min(len(cands), args.num * 3)
@@ -546,6 +676,35 @@ def clean_leftovers(base: Path):
 
 
 # ----------------------------------------------------------------------------- analysis
+LAST_BANDS = None   # (hops, 16) log band energies from the last analyze_audio call - sound fingerprints
+
+
+def alert_duplicates(cands, bands, offset=0.0, thresh=0.97):
+    """Stream alerts (donations, subs, TTS jingles) are the SAME sound every time. Candidates whose 2-second
+    sound fingerprint matches another candidate's almost exactly are ranked down."""
+    if bands is None or len(cands) < 2:
+        return
+    sigs = []
+    for c in cands:
+        i0, i1 = int((c.peak - 0.5) / HOP), int((c.peak + 1.5) / HOP)
+        seg = bands[max(0, i0):max(0, i1)]
+        if len(seg) < 3:
+            sigs.append(None)
+            continue
+        v = (seg - seg.mean()).ravel()
+        sigs.append(v / (np.linalg.norm(v) + 1e-9))
+    for i, c in enumerate(cands):
+        if sigs[i] is None:
+            continue
+        twins = sum(1 for j, o in enumerate(sigs) if j != i and o is not None and len(o) == len(sigs[i])
+                    and float(sigs[i] @ o) > thresh)
+        if twins:
+            c.score -= 2.5
+            c.hype_hits = c.hype_hits + ["repeated sound (alert?)"]
+            log(f"  {fmt_time(offset + c.peak).split('.')[0]}: same sound as {twins} other moment(s) "
+                f"(stream alert?) -> ranked down")
+
+
 def analyze_audio(path: str, duration: float):
     """Stream audio through ffmpeg (low memory, works on 10h+ VODs)."""
     sr = 8000
@@ -555,6 +714,9 @@ def analyze_audio(path: str, duration: float):
     freqs = np.fft.rfftfreq(n, 1 / sr)
     hi_mask = freqs > 1000
     low_mask = (freqs > 25) & (freqs < 150)   # voices sit above this; explosions / crashes / bass hits don't
+    edges = np.geomspace(100, 3900, 17)
+    band_idx = [np.where((freqs >= edges[i]) & (freqs < edges[i + 1]))[0] for i in range(16)]
+    bands = []
     win = np.hanning(n).astype(np.float32)
     loud, bright, boom = [], [], []
     buf = b""
@@ -574,10 +736,13 @@ def analyze_audio(path: str, duration: float):
         spec = np.abs(np.fft.rfft(frames * win, axis=1)) ** 2
         bright.extend(spec[:, hi_mask].sum(1) / (spec.sum(1) + 1e-10))
         boom.extend(10 * np.log10(spec[:, low_mask].sum(1) + 1e-9))
+        bands.extend(np.stack([np.log10(spec[:, ix].sum(1) + 1e-9) for ix in band_idx], axis=1).astype(np.float32))
         pct = min(100, len(loud) * 100 // total)
         print(f"\r[clipforge]   audio analysis {pct:3d}%", end="", flush=True)
     proc.wait()
     print()
+    global LAST_BANDS
+    LAST_BANDS = np.array(bands, dtype=np.float32).reshape(-1, 16)
     return (np.array(loud, dtype=np.float32), np.array(bright, dtype=np.float32),
             np.array(boom, dtype=np.float32))
 
@@ -740,6 +905,12 @@ def enrich_with_transcript(clip: Clip, tr: Transcriber, src, duration, min_len, 
     wps = len(clip.words) / max(clip.dur, 1)
     clip.hype_hits = list(hits)
     clip.score += 0.6 * min(hs, 6) + 0.25 * min(wps, 4)
+    # platforms limit reach on drug talk: push those moments right down
+    if re.search(r"\b(cocaine|meth|heroin|fentanyl|xanax|drugs|drug deal\w*|(sell|selling|sold|smoke|smoking)"
+                 r" (crack|weed|coke)|crack (rock|house|cocaine)|weed)\b",
+                 " ".join(w for a, _, w in words if clip.peak - 15 <= a <= clip.peak + 10).lower()):
+        clip.score -= 4.0
+        clip.hype_hits = clip.hype_hits + ["drug talk (skipped)"]
     # crashout = dense swearing / laughing / yelling around the moment, not one word
     near = [w.lower() for a, _, w in words if clip.peak - 10 <= a <= clip.peak + 5]
     rage = sum(1 for w in near if re.search(r"fuck|shit|bitch|damn|hell|bro+|what+|no+o\b|ha(ha)+|lmao|why", w))
@@ -1014,7 +1185,8 @@ def video_filter(args, info, W, H, D, P, dark=None, bar=True):
     if args.zoom and 0.5 < P < D - 0.5:
         # quick punch-in on the peak moment
         z = f"1+{args.zoom:.3f}*exp(-pow((in_time-{P:.2f})/0.45\\,2))"
-        g += (f";{chain}zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={W}x{H}:fps={fps}[vz]")
+        zy = "ih*0.18-(ih/zoom/2)" if args.layout == "stack" else "ih/2-(ih/zoom/2)"   # stack: zoom on the face
+        g += (f";{chain}zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='max(0\\,{zy})':d=1:s={W}x{H}:fps={fps}[vz]")
         chain = "[vz]"
     if dark:
         g += f";{chain}vignette=angle=PI/3:enable='between(t,{dark[0]:.2f},{dark[1]:.2f})'[vd]"
@@ -1133,7 +1305,11 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
         if pool:
             music = random.Random(idx).choice(sorted(pool)).resolve()
 
-    af = [f"{game}aresample=48000,aformat=channel_layouts=stereo,volume={args.game_volume}[g0]"]
+    early_swears = [(a, b) for a, b, w in ((a - clip.start, b - clip.start, w) for a, b, w in clip.words)
+                    if a < 5.0 and censor(re.sub(r"[^\w']", "", w)) != re.sub(r"[^\w']", "", w)] \
+        if (args.censor and args.bleep) else []
+    mute = "".join(f",volume=enable='between(t,{a - 0.03:.2f},{b + 0.03:.2f})':volume=0" for a, b in early_swears)
+    af = [f"{game}aresample=48000,aformat=channel_layouts=stereo,volume={args.game_volume}{mute}[g0]"]
     g_label = "[g0]"
     mix_inputs = []
     if voices:
@@ -1175,6 +1351,17 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
         af.append(f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo,volume={args.sfx_volume}[sfx]")
         n_in += 1
         mix_inputs.append("[sfx]")
+    swears = [(a - clip.start, b - clip.start) for a, b, w in clip.words
+              if censor(re.sub(r"[^\w']", "", w)) != re.sub(r"[^\w']", "", w)]
+    bleeps = [(a, b) for a, b in swears if args.bleep and a < 5.0] if args.censor else []
+    if bleeps:
+        import beats
+        btrack = beats.make_beep_track(D, bleeps, cdir / "bleep").resolve()
+        cmd += ["-i", str(btrack)]
+        af.append(f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo[bleep]")
+        n_in += 1
+        mix_inputs.append("[bleep]")
+        log(f"  bleeped {len(bleeps)} swear(s) in the first 5 s")
     meme_sounds = [(m[0], m[1]) for m in memes if m[1]]
     if meme_sounds:
         import beats
@@ -1210,7 +1397,8 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
     run([FFMPEG, "-y", "-v", "error", "-ss", f"{max(0, P):.2f}", "-i", str(main), "-frames:v", "1",
          "-q:v", "2", str(out.with_suffix(".jpg"))])
     if post:
-        story_edit(args, main, out, cdir, W, H, D, P, font, venc, flash=flash)
+        story_edit(args, main, out, cdir, W, H, D, P, font, venc, flash=flash,
+                   swears=swears if (args.censor and args.bleep) else [])
     return out, title
 
 
@@ -1239,7 +1427,7 @@ def best_action_window(main: Path, P: float, D: float, win: float = 1.2) -> tupl
     return (best_c, max(best, 0.0)) if best >= 0 else (P, 0.0)
 
 
-def story_edit(args, main: Path, out: Path, cdir: Path, W, H, D, P, font, venc, flash=True):
+def story_edit(args, main: Path, out: Path, cdir: Path, W, H, D, P, font, venc, flash=True, swears=()):
     """Flash-forward hook (+ rewind) at the start and a slow-motion instant replay after the peak."""
     fps = args.fps
     segs = []  # (video filters, audio filters, duration, label)
@@ -1251,8 +1439,10 @@ def story_edit(args, main: Path, out: Path, cdir: Path, W, H, D, P, font, venc, 
         flash = False   # no clearly strong frame to open on -> no rewind gimmick
     if flash:
         a, b = hot - 0.6, hot + 0.6   # the most visually active ~1 s near the peak, not just the loudest
+        fmute = "".join(f",volume=enable='between(t,{max(0, x - a) - 0.03:.2f},{y - a + 0.03:.2f})':volume=0"
+                        for x, y in swears if y > a and x < b)   # the opening second is the first thing heard
         segs.append((f"trim={a:.3f}:{b:.3f},setpts=PTS-STARTPTS",
-                     f"atrim={a:.3f}:{b:.3f},asetpts=PTS-STARTPTS", b - a, "flash"))
+                     f"atrim={a:.3f}:{b:.3f},asetpts=PTS-STARTPTS{fmute}", b - a, "flash"))
         segs.append((f"trim={a:.3f}:{b:.3f},setpts=PTS-STARTPTS,reverse,setpts=0.5*PTS,fps={fps},"
                      f"noise=alls=28:allf=t,eq=saturation=0.25:contrast=1.2",
                      f"atrim={a:.3f}:{b:.3f},asetpts=PTS-STARTPTS,areverse,atempo=2.0,volume=0.5",
@@ -1412,10 +1602,12 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
     log("Step 1/4  analysing audio + scenes ...")
     if info["has_audio"]:
         loud, bright, boom = analyze_audio(src, dur)
+        bands_here = LAST_BANDS
     else:
         k = int(dur / HOP)
         loud, bright = np.full(k, -60, np.float32), np.zeros(k, np.float32)
         boom = np.full(k, -90, np.float32)
+        bands_here = None
     scenes = analyze_scenes(src, len(loud), args.fast)
     score, silent = excitement_curve(loud, bright, scenes, boom)
     if center is not None:
@@ -1436,6 +1628,7 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
         print()
     else:
         log("Step 3/4  (skipped transcription)")
+    alert_duplicates(cands, bands_here, offset)
     if args.motion_check:
         for c in cands:
             apply_gameplay(c, gameplay_stats(src, c.peak - MOTION_BEFORE, MOTION_BEFORE + MOTION_AFTER), offset)
@@ -1475,22 +1668,32 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
             c.cold_open = True
             c.start = max(c.start, c.peak - 4.0)
     ranked = list(final)
-    for c in final:   # never open on a black / loading frame: nudge the start forward (max 3 s)
-        for _ in range(3):
-            st = gameplay_stats(src, c.start, 0.8)
-            if not st or st["black"] < 0.5 or c.peak - c.start < 6:
+    for c in final:   # never open on a black / loading / map / menu screen: nudge the start forward (max 6 s)
+        for _ in range(6):
+            if c.peak - c.start < 4:
+                break
+            st = gameplay_stats(src, c.start, 1.0)
+            if not st or (st["black"] < 0.5 and st["still"] < 0.6):
                 break
             c.start += 1.0
+        c.words = [w for w in c.words if w[0] >= c.start - 0.05]
     if args.order == "time":
         final.sort(key=lambda c: c.start)
 
-    log(f"Step 4/4  rendering {len(final)} clip(s) (layout={args.layout}) ...")
+    clip_args = args
+    if args.layout == "auto" or (args.layout == "stack" and not args.facecam):
+        import copy
+        clip_args = copy.copy(args)
+        box = detect_facecam(src) if not args.facecam else args.facecam
+        clip_args.layout, clip_args.facecam = ("stack", box) if box else ("crop", None)
+        log(f"  facecam {'found at ' + box + ' -> stack layout' if box else 'not found -> crop layout'}")
+    log(f"Step 4/4  rendering {len(final)} clip(s) (layout={clip_args.layout}) ...")
     results = []
     for i, c in enumerate(final):
         idx = first_idx + i
         log(f"  clip {idx}: {fmt_time(c.start + offset)} -> {fmt_time(c.end + offset)} "
             f"({c.dur:.0f}s{', hype: ' + ', '.join(c.hype_hits) if c.hype_hits else ''})")
-        out, title = render_clip(args, src, info, c, idx, outdir, workdir, font)
+        out, title = render_clip(clip_args, src, info, c, idx, outdir, workdir, font)
         results.append((out, title, c, offset, ranked.index(c) + 1))
     return results
 
@@ -1513,9 +1716,9 @@ def main(argv=None):
                     help="always use --length; by default clips end ~1.5 s after the reaction dies down (8-35 s)")
     ap.add_argument("--min-len", type=float, default=15)
     ap.add_argument("--max-len", type=float, default=60)
-    ap.add_argument("--layout", choices=["blur", "crop", "stack", "landscape"], default="blur",
-                    help="blur=9:16 with blurred fill (default), crop=9:16 centre crop, "
-                         "stack=facecam on top + gameplay below, landscape=16:9")
+    ap.add_argument("--layout", choices=["auto", "blur", "crop", "stack", "landscape"], default="auto",
+                    help="auto (default) = stack if a facecam is found, else crop; blur=9:16 with blurred fill, "
+                         "crop=9:16 centre crop, stack=facecam on top + gameplay below, landscape=16:9")
     ap.add_argument("--facecam", help="facecam box x:y:w:h in px or 0-1 fractions (for --layout stack)")
     ap.add_argument("--no-captions", action="store_true", help="skip Whisper transcription/captions")
     ap.add_argument("--whisper-model", default="base", help="tiny|base|small|medium|large-v3 (default base)")
@@ -1551,6 +1754,8 @@ def main(argv=None):
     ap.add_argument("--keep-game-subs", dest="hide_game_subs", action="store_false",
                     help="crop/stack: keep the bottom of the game picture (by default it is trimmed so the game's "
                          "own subtitles don't show twice next to ours)")
+    ap.add_argument("--no-bleep", dest="bleep", action="store_false",
+                    help="don't bleep swear words in the first 5 s (YouTube limits reach for early swearing)")
     ap.add_argument("--no-censor", dest="censor", action="store_false",
                     help="show swear words in captions uncensored (default: F**K style)")
     ap.add_argument("--music-volume", type=float, default=0.18)
@@ -1571,6 +1776,8 @@ def main(argv=None):
     ap.add_argument("-m", "--moments", default=None,
                     help="timestamps of great moments, e.g. '3:00:35, 1:22:10' -> one clip each, "
                          "downloads only ~2 min around each (a link with ?t=3h0m35s works too)")
+    ap.add_argument("--no-comments", dest="comments", action="store_false",
+                    help="don't read YouTube comments for timestamps like '3:45 LMAO'")
     ap.add_argument("--no-heatmap", dest="heatmap", action="store_false",
                     help="don't use YouTube's 'Most replayed' graph to pick moments (used automatically when present)")
     ap.add_argument("--mode", choices=["auto", "youtube", "twitch", "full", "smart"], default="auto",
@@ -1588,8 +1795,7 @@ def main(argv=None):
     for exe in (FFMPEG, FFPROBE):
         if not shutil.which(exe):
             sys.exit(f"'{exe}' not found. Install ffmpeg and make sure it is on PATH.")
-    if args.layout == "stack" and not args.facecam:
-        sys.exit("--layout stack needs --facecam x:y:w:h")
+
 
     outdir = Path(args.out).resolve()
     outdir.mkdir(parents=True, exist_ok=True)
@@ -1618,12 +1824,13 @@ def main(argv=None):
             log(f"Moment mode: {len(moments)} timestamp(s) -> 1 clip each, downloading only "
                 f"{args.before:.0f}s before / {args.after:.0f}s after each one")
             jobs = [(max(0.0, m - args.before), m + args.after, 1, m, 8.0) for m in moments]
-        elif is_url and args.heatmap and (hm := heatmap_moments(
-                fetch_meta(src_in), args.num, args.length, parse_time(args.start), parse_time(args.end))):
+        elif is_url and args.heatmap and (hm := viewer_moments(
+                fetch_meta(src_in), comment_mentions(src_in, fetch_meta(src_in)) if args.comments else [],
+                args.num, args.length, parse_time(args.start), parse_time(args.end))):
             total = float(fetch_meta(src_in).get("duration") or 0)
             w = max(total / 100.0, 10.0)   # YouTube splits the graph into ~100 parts
             b, a = min(60.0, max(args.length * 0.8 + 8, w * 0.7)), min(60.0, max(args.length * 0.6 + 8, w * 0.7))
-            log("Most replayed (YouTube viewers' rewatch graph): " +
+            log("Viewers' best moments (Most replayed + comment timestamps): " +
                 ", ".join(f"{fmt_time(t).split('.')[0]} ({v:.0%})" for t, v in hm))
             log(f"Downloading only ~{b + a:.0f}s of video around each of {len(hm)} moments")
             jobs = [(max(0.0, t - b), t + a, 1, t, 0.0) for t, _ in hm]

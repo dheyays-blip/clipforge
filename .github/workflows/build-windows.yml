@@ -32,6 +32,9 @@ jobs:
           Copy-Item $bin.FullName .
           Copy-Item (Join-Path $bin.DirectoryName "ffprobe.exe") .
 
+      - name: Logic tests (moment picking, comments, chat, censor)
+        run: python tests/test_logic.py
+
       - name: Real clip test with the bundled ffmpeg (blocks release if it fails)
         shell: pwsh
         env:
@@ -98,7 +101,7 @@ jobs:
           pyinstaller --noconfirm --windowed --name ClipForge
           --collect-all faster_whisper --collect-all ctranslate2 --collect-all onnxruntime
           --collect-all tokenizers --collect-all edge_tts --collect-all yt_dlp
-          --collect-data certifi
+          --collect-data certifi --collect-all cv2
           --hidden-import pyttsx3.drivers --hidden-import pyttsx3.drivers.sapi5 --hidden-import beats
           --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;."
           clipforge_gui.py
