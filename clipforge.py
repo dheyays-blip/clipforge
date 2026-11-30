@@ -284,7 +284,8 @@ def gameplay_stats(path: str, start: float | None = None, dur: float | None = No
                                  "[b]crop=iw:ih*0.08:0:ih-ih*0.08[b2];[t2][b2]vstack", start, dur)
     bmax = np.array([f.get("YMAX", 255.0) for f in bands]) if bands else np.array([255.0])
     letterbox = float(np.mean(bmax < 28)) if float(np.mean(yavg)) > 30 else 0.0
-    return {"ydif": float(ydif.mean()), "still": float(np.mean(ydif < 0.8)),
+    # calibrated on real GTA streams (5 fps, 160 px): map/menu screens ~0-5, gameplay ~15-50
+    return {"ydif": float(ydif.mean()), "still": float(np.mean(ydif < 3.0)),
             "black": float(np.mean(yavg < 22)), "letterbox": letterbox}
 
 
@@ -297,7 +298,7 @@ def gameplay_factor(st: dict | None) -> tuple[float, str]:
     """0.1 (nothing happening) .. 1.1 (lots of action). Unknown -> 1 (no change)."""
     if not st:
         return 1.0, ""
-    g = 0.2 + 0.9 * min(st["ydif"] / 4.0, 1.0)
+    g = 0.2 + 0.9 * min(st["ydif"] / 12.0, 1.0)
     why = ""
     if st["black"] > 0.5:
         g, why = min(g, 0.12), "black / loading screen"
@@ -640,6 +641,7 @@ class Clip:
     segments: list = field(default_factory=list)   # (start, end, text) absolute seconds
     hype_hits: list = field(default_factory=list)
     motion: float | None = None
+    cold_open: bool = False
 
     @property
     def dur(self):
@@ -801,17 +803,22 @@ def find_memes(words, start, D, avoid=(), max_events=2, gap=5.0):
 
 
 def make_title(clip: Clip, idx: int) -> str:
-    # prefer a short, hype-y line the streamer actually said
-    best, best_s = None, 0.0
-    for _, _, txt in clip.segments:
-        n = len(txt.split())
+    """Title = the strongest line actually said around the moment. No line worth quoting -> no title
+    (a wrong generic title like 'CLUTCH MOMENT' on a fail is worse than none)."""
+    best, best_s = None, -1.0
+    for a, b, txt in clip.segments:
+        words = txt.split()
+        if not 2 <= len(words) <= 8:
+            continue
         sc, _ = hype_score(txt)
-        if 1 <= n <= 7 and sc > best_s:
+        sc += 0.5 * txt.count("!") + 0.3 * txt.count("?")
+        sc -= 0.08 * abs((a + b) / 2 - clip.peak)       # prefer what was said right at the moment
+        if sc > best_s:
             best, best_s = txt, sc
-    if best and best_s >= 1.0:
+    if best and best_s >= 0.6:
         t = re.sub(r"[^\w' ?!]", "", best).strip().upper()
         return f'"{t}"'
-    return HOOK_TITLES[idx % len(HOOK_TITLES)]
+    return ""
 
 
 # ----------------------------------------------------------------------------- voice
@@ -955,7 +962,7 @@ def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, wo
                      f"{{\\pos({x},{y})\\frz{rot}\\fscx40\\fscy40\\t(0,120,\\fscx115\\fscy115)"
                      f"\\t(120,220,\\fscx100\\fscy100)\\fad(0,250)}}{ass_clean(st_text)}")
     if outro_text:
-        lines.append(f"Dialogue: 2,{ass_time(max(0, D - 2.5))},{ass_time(D)},Outro,,0,0,0,,"
+        lines.append(f"Dialogue: 2,{ass_time(max(0, D - 1.5))},{ass_time(D)},Outro,,0,0,0,,"
                      f"{{\\fad(200,0)}}{ass_clean(outro_text.upper())}")
     return "\n".join(lines) + "\n"
 
@@ -1184,7 +1191,8 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
     af.append(f"{a_last}loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,"
               f"afade=t=in:d=0.2,afade=t=out:st={max(0, D - 0.5):.2f}:d=0.5[aout]")
 
-    post = (args.flash or args.replay) and 1.4 < P < D - 1.0
+    flash = args.flash and not clip.cold_open
+    post = (flash or args.replay) and 1.4 < P < D - 1.0
     graph = video_filter(args, info, W, H, D, P, dark=tease_window, bar=args.progress_bar and not post) + ";" + ";".join(af)
     (cdir / "graph.txt").write_text(graph, encoding="utf-8")  # for debugging only
     # pass the graph inline: -filter_complex_script was removed in ffmpeg 8
@@ -1202,7 +1210,7 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
     run([FFMPEG, "-y", "-v", "error", "-ss", f"{max(0, P):.2f}", "-i", str(main), "-frames:v", "1",
          "-q:v", "2", str(out.with_suffix(".jpg"))])
     if post:
-        story_edit(args, main, out, cdir, W, H, D, P, font, venc)
+        story_edit(args, main, out, cdir, W, H, D, P, font, venc, flash=flash)
     return out, title
 
 
@@ -1231,15 +1239,17 @@ def best_action_window(main: Path, P: float, D: float, win: float = 1.2) -> tupl
     return (best_c, max(best, 0.0)) if best >= 0 else (P, 0.0)
 
 
-def story_edit(args, main: Path, out: Path, cdir: Path, W, H, D, P, font, venc):
+def story_edit(args, main: Path, out: Path, cdir: Path, W, H, D, P, font, venc, flash=True):
     """Flash-forward hook (+ rewind) at the start and a slow-motion instant replay after the peak."""
     fps = args.fps
     segs = []  # (video filters, audio filters, duration, label)
     hot, hot_motion = best_action_window(main, P, D)
-    replay = args.replay and hot_motion >= 2.0   # only replay real on-screen action, never maps/menus/black
+    replay = args.replay and hot_motion >= 4.0   # only replay real on-screen action, never maps/menus/black
     if args.replay and not replay:
         log("  replay skipped: not enough on-screen action around the moment")
-    if args.flash:
+    if flash and hot_motion < 4.0:
+        flash = False   # no clearly strong frame to open on -> no rewind gimmick
+    if flash:
         a, b = hot - 0.6, hot + 0.6   # the most visually active ~1 s near the peak, not just the loudest
         segs.append((f"trim={a:.3f}:{b:.3f},setpts=PTS-STARTPTS",
                      f"atrim={a:.3f}:{b:.3f},asetpts=PTS-STARTPTS", b - a, "flash"))
@@ -1321,6 +1331,50 @@ def concat(clips: list[Path], out: Path, workdir: Path) -> Path:
     return out
 
 
+def write_post_kit(out: Path, title: str, c, offset: float, src: str, meta: dict | None):
+    """clip_XX.txt next to each clip: title, caption, hashtags and a credit line - ready to paste."""
+    meta = meta or {}
+    who = meta.get("uploader") or meta.get("channel") or ""
+    site = {"Youtube": "YouTube", "TwitchVod": "Twitch", "Kick": "Kick"}.get(meta.get("extractor_key", ""),
+                                                                          meta.get("extractor_key", ""))
+    t = int(offset + c.start)
+    link = ""
+    if re.match(r"^https?://", src):
+        if "twitch.tv" in src:
+            link = f"{src}?t={t // 3600}h{t % 3600 // 60}m{t % 60}s"
+        else:
+            link = f"{src}{'&' if '?' in src else '?'}t={t}s"
+    quote = title.strip('"') if title else ""
+    if not quote:
+        lines = [x for _, _, x in c.segments if 2 <= len(x.split()) <= 12]
+        quote = lines[len(lines) // 2].strip() if lines else ""
+    src_title = (meta.get("title") or "").lower()
+    tags = ["#shorts"]
+    if who:
+        tags.append("#" + re.sub(r"\W", "", who).lower())
+    for key, tag in (("gta", "#gta6"), ("minecraft", "#minecraft"), ("fortnite", "#fortnite"),
+                     ("valorant", "#valorant"), ("cs2", "#cs2"), ("warzone", "#warzone")):
+        if key in src_title:
+            tags.append(tag)
+            break
+    tags += ["#gaming", "#clips"]
+    body = [f"TITLE: {quote.upper() if quote else (who + ' moment' if who else 'Clip')}",
+            "", "CAPTION:", (f'"{quote}" 💀' if quote else "Watch till the end 👀"),
+            "", "HASHTAGS:", " ".join(tags[:5])]
+    if who:
+        body += ["", "CREDIT:", f"🎥 {who} on {site}" if site else f"🎥 {who}"]
+    if link:
+        body += [f"Full stream/video: {link}"]
+    out.with_suffix(".txt").write_text("\n".join(body) + "\n", encoding="utf-8")
+
+
+def make_review_sheet(out: Path):
+    """clip_XX_sheet.jpg: 10 frames in a 5x2 grid, to judge a clip without opening it."""
+    d = probe(str(out))["duration"]
+    run([FFMPEG, "-y", "-v", "error", "-i", str(out), "-vf", f"fps=10/{max(d, 1):.3f},scale=216:-2,tile=5x2",
+         "-frames:v", "1", "-q:v", "3", str(out.with_name(out.stem + "_sheet.jpg"))])
+
+
 def build_finals(clips_out: list[Path], durs: list[float], platforms: list[str],
                  outdir: Path, workdir: Path) -> list[Path]:
     """One FINAL video per platform, split into parts if it is longer than the platform allows."""
@@ -1392,6 +1446,34 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
             final.append(c)
         if len(final) >= n:
             break
+    if not args.fixed_length:
+        sl = smooth(loud, 0.7)
+        calm = float(np.percentile(sl, 40)) + 3.0
+        for c in final:
+            # end 1.5 s after the reaction dies down (not padded to a fixed length), keep 8-35 s
+            i = int((c.peak + 1.5) / HOP)
+            end_t = None
+            while i + 2 < len(sl):
+                if sl[i] < calm and sl[i + 1] < calm and sl[i + 2] < calm:
+                    end_t = i * HOP + 1.5
+                    break
+                i += 1
+            if end_t is None:
+                end_t = c.end
+            c.start = max(c.start, c.peak - 10.0)          # short build-up, get to the point
+            c.end = min(max(end_t, c.peak + 3.0), c.start + 35.0, dur)
+            for a, b, _ in c.words:                         # don't cut a word in half
+                if a < c.end < b:
+                    c.end = min(b + 0.15, dur)
+            if c.end - c.start < 8.0:
+                c.start = max(0.0, c.end - 8.0)
+            c.words = [w for w in c.words if w[0] >= c.start - 0.05 and w[1] <= c.end + 0.05]
+    for c in final:
+        # cold open: if the moment itself isn't visually strong, skip the flash-forward gimmick and
+        # start 4 s before it so the first seconds are already the action
+        if args.flash and c.motion is not None and c.motion < 6.0:
+            c.cold_open = True
+            c.start = max(c.start, c.peak - 4.0)
     ranked = list(final)
     for c in final:   # never open on a black / loading frame: nudge the start forward (max 3 s)
         for _ in range(3):
@@ -1427,6 +1509,8 @@ def main(argv=None):
     ap.add_argument("-o", "--out", default="clips_out", help="output folder (default: clips_out)")
     ap.add_argument("-n", "--num", type=int, default=5, help="number of clips (default 5)")
     ap.add_argument("--length", type=float, default=30, help="target clip length seconds (default 30)")
+    ap.add_argument("--fixed-length", action="store_true",
+                    help="always use --length; by default clips end ~1.5 s after the reaction dies down (8-35 s)")
     ap.add_argument("--min-len", type=float, default=15)
     ap.add_argument("--max-len", type=float, default=60)
     ap.add_argument("--layout", choices=["blur", "crop", "stack", "landscape"], default="blur",
@@ -1456,6 +1540,8 @@ def main(argv=None):
                     help="add a short slow-motion REPLAY after the big moment (only used when there is real "
                          "on-screen action there). Off by default")
     ap.add_argument("--no-replay", dest="replay", action="store_false", help=argparse.SUPPRESS)
+    ap.add_argument("--memes", dest="memes", action="store_true",
+                    help="add meme sounds + text stickers (vine boom, sad trombone, air horn, LMAOOO). Off by default")
     ap.add_argument("--no-memes", dest="memes", action="store_false",
                     help="turn off meme sounds + text stickers (vine boom, sad trombone, air horn, LMAOOO)")
     ap.add_argument("--outro", default=None, help="outro text spoken + shown at the end, e.g. 'Follow for more!'")
@@ -1563,6 +1649,12 @@ def main(argv=None):
                                                                shift=shift):
                     outputs.append(out)
                     durs.append(probe(str(out))["duration"])
+                    try:
+                        write_post_kit(out, title, c, offset, src_in,
+                                       fetch_meta(src_in) if is_url else None)
+                        make_review_sheet(out)
+                    except Exception as e:
+                        log(f"  (posting kit / review sheet skipped: {type(e).__name__})")
                     report.append({"file": out.name, "thumbnail": out.with_suffix(".jpg").name,
                                    "title": title, "rank": rank, "moment": fmt_time(center) if center else None,
                                    "start": round(c.start + offset, 2), "end": round(c.end + offset, 2),

@@ -106,6 +106,8 @@ python clipforge.py "https://www.twitch.tv/videos/123456789" -n 8
 | `--no-flash` / `--no-memes` | turn off the flash-forward hook (opens on the most action-packed second near the moment) or meme sounds + stickers |
 | `--replay` | add a short slow-mo REPLAY after the moment - off by default, and only used when there is real on-screen action |
 | `--no-motion-check` | turn off the gameplay check. By default a moment's score is streamer hype x gameplay action: still maps/menus, black/loading screens and letterboxed cutscenes are ranked down, explosions/crashes (deep-bass hits) count extra. Smart scan checks the picture with tiny 160p previews |
+| `--memes` | add meme sounds + stickers (off by default) |
+| `--fixed-length` | always use `--length`; by default clips end ~1.5 s after the reaction dies down (8-35 s) |
 | `--no-heatmap` | don't use YouTube's Most replayed graph |
 | `--keep-game-subs` | crop/stack: keep the bottom of the game picture (by default it's trimmed so the game's own subtitles don't show twice) |
 | `--no-censor` | show swear words in captions (default hides them: `F**K`) |
@@ -126,6 +128,12 @@ python clipforge.py "https://www.twitch.tv/videos/123456789" -n 8
 Temporary files go inside your **output folder**, so pick an output folder on a drive with free space
 (a pendrive formatted NTFS/exFAT works too). ClipForge checks free space before downloading and always
 deletes its temporary files afterwards. Rough download sizes at 720p: **~1.8 GB per hour** of stream.
+
+## What you get per clip
+- `clip_XX_<title>.mp4`: the clip
+- `clip_XX_<title>.txt`: posting kit - title, caption, hashtags, credit line, link to the moment
+- `clip_XX_<title>_sheet.jpg`: 10 frames in a grid to judge the clip without opening it
+- `clip_XX_<title>.jpg`: thumbnail
 
 ## Tips
 - Put a few royalty-free tracks in a `music` folder and pass `--music music`.

@@ -120,8 +120,8 @@ class App(tk.Tk):
             values=["en-US-ChristopherNeural", "en-US-GuyNeural", "en-US-AriaNeural", "en-US-ChristopherNeural",
                     "en-GB-RyanNeural", "en-IN-PrabhatNeural", "hi-IN-MadhurNeural", "es-ES-AlvaroNeural"])
         add("Outro text (optional)", "outro", "Follow for more!")
-        add("Background music (pick or Browse)", "music", "hype", browse="dir", widget="editcombo",
-            values=["hype", "chill", "suspense", "auto", "none"])
+        add("Background music (pick or Browse)", "music", "none", browse="dir", widget="editcombo",
+            values=["none", "hype", "chill", "suspense", "auto"])
         ttk.Label(f, foreground="#666", text="hype / chill / suspense = built-in copyright-free beats that "
                   "get quieter when the streamer talks. Or Browse to a folder of your own music.",
                   wraplength=560).grid(row=row, column=1, columnspan=2, sticky="w")
@@ -140,8 +140,8 @@ class App(tk.Tk):
         ttk.Checkbutton(f, text="Instant replay (off by default): short slow-mo REPLAY, only when there is real action",
                         variable=self.replay).grid(row=row, column=1, sticky="w")
         row += 1
-        self.memes = tk.BooleanVar(value=True)
-        ttk.Checkbutton(f, text="Meme sounds + stickers: vine boom on WHAT, sad trombone on BRUH, "
+        self.memes = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="Meme sounds + stickers (off by default): vine boom on WHAT, sad trombone on BRUH, "
                         "air horn on LET'S GO, LMAOOO on laughs", variable=self.memes).grid(
             row=row, column=1, sticky="w")
         row += 1
@@ -165,7 +165,7 @@ class App(tk.Tk):
             else:   # carry over older settings (output folder etc.) but use the new cleaner defaults
                 old = self.SETTINGS.with_name(".clipforge_settings_v2.json")
                 data = json.loads(old.read_text(encoding="utf-8")) if old.exists() else {}
-                for k in ("commentary", "layout"):
+                for k in ("commentary", "layout", "music"):
                     data.pop(k, None)
             for k, v in data.items():
                 if k in self.vars and k not in ("input", "moments"):
@@ -219,8 +219,8 @@ class App(tk.Tk):
             cmd += ["--no-flash"]
         if self.replay.get():
             cmd += ["--replay"]
-        if not self.memes.get():
-            cmd += ["--no-memes"]
+        if self.memes.get():
+            cmd += ["--memes"]
         if not self.motion.get():
             cmd += ["--no-motion-check"]
         if not self.captions.get():
