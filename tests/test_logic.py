@@ -56,6 +56,13 @@ def test_titles_never_generic():
     assert "CLUTCH" not in c.make_title(seg("um"), 1)
 
 
+def test_hindi_hype():
+    assert c.hype_score("अरे भाई मर गया!")[0] >= 3
+    assert c.hype_score("नमस्ते दोस्तों")[0] == 0
+    w = lambda seq: [(10 + i * 0.3, 10.2 + i * 0.3, x) for i, x in enumerate(seq)]
+    assert c.crashout_count(w("अरे बाप मर गया बचाओ नहीं".split()), 11) >= 4
+
+
 def test_censor():
     assert c.censor("WHAT THE FUCK") == "WHAT THE F**K"
     assert c.censor("assassin class") == "assassin class"

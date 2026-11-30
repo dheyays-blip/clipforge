@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -71,6 +72,10 @@ HYPE_PHRASES = {
     "yes": 0.6, "no no no": 2.0, "what": 0.4, "dude": 0.6, "bro": 0.5, "wow": 1.0,
     "run": 0.5, "help": 0.6, "dead": 0.6, "win": 0.6, "kill": 0.5, "ace": 1.0,
     "hahaha": 1.5, "haha": 1.0, "lmao": 1.0, "first try": 1.5, "world record": 2.0,
+    # Hindi / Hinglish (Techno Gamerz & co.) - Devanagari as Whisper writes it, plus romanised
+    "अरे": 1.2, "भाई": 0.6, "क्या": 0.6, "मर गया": 2.0, "मर गए": 2.0, "बचाओ": 2.0, "भागो": 1.5, "ओ तेरी": 2.0,
+    "हाहा": 1.0, "बाप रे": 2.0, "गया": 0.4, "नहीं": 0.8, "arre": 1.2, "bhai": 0.6, "mar gaya": 2.0,
+    "bachao": 2.0, "bhago": 1.5, "o teri": 2.0, "baap re": 2.0, "kya": 0.6,
 }
 HOOK_TITLES = ["WAIT FOR IT...", "THIS WAS INSANE", "NO WAY THIS HAPPENED",
                "CLUTCH MOMENT", "UNBELIEVABLE", "DID THAT JUST HAPPEN?",
@@ -186,7 +191,7 @@ def ensure_space(folder: Path, need_bytes: float, what: str):
 
 
 # rough download sizes per hour of video (bytes) incl. audio
-MB_PER_HOUR = {"480": 900e6, "720": 1.8e9, "1080": 3.6e9, "best": 7e9}
+MB_PER_HOUR = {"360": 600e6, "480": 900e6, "720": 1.8e9, "1080": 3.6e9, "best": 7e9}
 
 
 def fetch_input(src: str, workdir: Path, start=None, end=None, quality="720") -> tuple[str, float]:
@@ -419,7 +424,10 @@ def gameplay_factor(st: dict | None) -> tuple[float, str]:
     """0.1 (nothing happening) .. 1.15 (camera moving the whole time). Unknown -> 1 (no change)."""
     if not st:
         return 1.0, ""
-    g = 0.15 + 1.0 * st.get("action", min(st["ydif"] / 12.0, 1.0))
+    # any real gameplay motion gets full credit; MORE camera motion (walking/driving) earns nothing extra -
+    # tested on real footage: a crash can move the picture less than plain driving. Impact sounds, the streamer's
+    # reaction and what they say decide which gameplay moment is best.
+    g = 0.15 + 1.0 * min(st.get("action", min(st["ydif"] / 12.0, 1.0)) / 0.4, 1.0)
     why = ""
     if st["black"] > 0.5:
         g, why = min(g, 0.12), "black / loading screen"
@@ -969,10 +977,12 @@ class Transcriber:
 
 
 def hype_score(text: str):
-    t = " " + re.sub(r"[^a-z' ]", " ", text.lower()) + " "
+    # keep letters of every script (Hindi Devanagari incl. vowel signs), drop punctuation
+    t = " " + "".join(ch if (ch.isalnum() or ch in "' " or unicodedata.category(ch).startswith("M")) else " "
+                      for ch in text.lower()) + " "
     hits, total = [], 0.0
     for p, w in HYPE_PHRASES.items():
-        c = len(re.findall(r"(?<![a-z'])" + re.escape(p) + r"(?![a-z'])", t))
+        c = len(re.findall(r"(?<![\w'])" + re.escape(p) + r"(?![\w'])", t))
         if c:
             hits.append(p)
             total += w * min(c, 3)
@@ -1014,11 +1024,14 @@ def enrich_with_transcript(clip: Clip, tr: Transcriber, src, duration, min_len, 
 
 def crashout_count(words, peak: float) -> int:
     """How many DIFFERENT exclamations / swears (+ laughs) around the moment. 'bro bro bro' counts once."""
-    near = [re.sub(r"[^a-z']", "", w.lower()) for a, _, w in words if peak - 10 <= a <= peak + 5]
+    keep = lambda w: "".join(ch for ch in w.lower()
+                             if ch.isalnum() or ch == "'" or unicodedata.category(ch).startswith("M"))
+    near = [keep(w) for a, _, w in words if peak - 10 <= a <= peak + 5]
     excl = {re.sub(r"(.)\1{2,}", r"\1\1", w) for w in near
             if re.fullmatch(r"(fuck\w*|shit\w*|bitch\w*|damn\w*|hell|wh?at+|why+|no{2,}|nah+|stop+|yo+|"
-                            r"bruh+|oh+|god|omg|wait+|help+|run+|dude)", w)}
-    laughs = sum(1 for w in near if re.fullmatch(r"(ha){2,}h?|lmf?ao+|lol+|hehe+", w))
+                            r"bruh+|oh+|god|omg|wait+|help+|run+|dude|"
+                            r"अरे|बाप|मर|मरा|बचाओ|भागो|नहीं|तेरी|arre|bachao|bhago|nahi+)", w)}
+    laughs = sum(1 for w in near if re.fullmatch(r"(ha){2,}h?|lmf?ao+|lol+|hehe+|(हा){2,}", w))
     return len(excl) + min(laughs, 3)
 
 
@@ -1930,7 +1943,7 @@ def main(argv=None):
     ap.add_argument("--after", type=float, default=60, help="seconds to grab after each moment (default 60)")
     ap.add_argument("--start", default=None, help="only use the video from this time, e.g. 1:30:00")
     ap.add_argument("--end", default=None, help="only use the video up to this time, e.g. 2:30:00")
-    ap.add_argument("--quality", choices=["480", "720", "1080", "best"], default="720",
+    ap.add_argument("--quality", choices=["360", "480", "720", "1080", "best"], default="720",
                     help="download quality for URLs (default 720 - smaller and faster)")
     args = ap.parse_args(argv)
 
@@ -1954,6 +1967,13 @@ def main(argv=None):
             moments = [url_t]
             log(f"Timestamp found in link: {fmt_time(url_t)}")
         tr = None
+        if args.find_only:
+            # finding is about speed: no transcription (that's what made it take ~15 min per moment on a laptop CPU)
+            # and low-res analysis. Captions are made later, only for the moments you pick.
+            args.no_captions = True
+            if args.quality in ("720", "1080", "best"):
+                args.quality = "360"
+            log("Find mode: fast scan (no captions, 360p) - captions are made later for the moments you pick")
         if not args.no_captions:
             try:
                 tr = Transcriber(args.whisper_model, args.language)
