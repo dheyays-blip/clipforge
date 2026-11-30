@@ -96,6 +96,11 @@ class App(tk.Tk):
         add("…or scan from (optional)", "start", "")
         add("…to (optional)", "end", "")
         add("How many clips (if no timestamps)", "num", "5")
+        self.find_only = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="Only FIND moments first (fast): saves a preview picture per moment + moments.txt. "
+                        "Then put the timestamps you like in 'Timestamps' and run again to make just those clips",
+                        variable=self.find_only).grid(row=row, column=1, columnspan=2, sticky="w")
+        row += 1
 
         header("2. Output")
         add("Save clips to (needs free space)", "out", str(Path.home() / "ClipForge_output"), browse="dir")
@@ -230,6 +235,8 @@ class App(tk.Tk):
             cmd += ["--replay"]
         if self.memes.get():
             cmd += ["--memes"]
+        if self.find_only.get():
+            cmd += ["--find-only"]
         if not self.bleep.get():
             cmd += ["--no-bleep"]
         if not self.motion.get():

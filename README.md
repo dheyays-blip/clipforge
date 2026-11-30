@@ -42,6 +42,12 @@ python clipforge.py "https://www.twitch.tv/videos/2939504732?t=3h0m35s"
 python clipforge.py "https://www.twitch.tv/videos/2939504732" -m "3:00:35, 1:22:10"
 ```
 
+## Find first, then clip (recommended)
+1. Tick **Only FIND moments first** (or `--find-only`): ClipForge saves one preview picture per moment
+   (`moment_HH-MM-SS.jpg`, 10 frames each) plus `moments.txt`. Fast - nothing is rendered.
+2. Look at the pictures, put the timestamps you like into **Timestamps** (e.g. `0:34:46, 1:12:05`) and run again:
+   only those clips are made. Automatic picking is good at finding candidates; your eye decides what is postable.
+
 ## How moments are picked
 1. **Your timestamps** (or a link with `?t=`), if you give any.
 2. **YouTube "Most replayed" + comment timestamps** ("12:10 bro crashed out"): where real viewers point (used automatically).
@@ -111,6 +117,7 @@ python clipforge.py "https://www.twitch.tv/videos/123456789" -n 8
 | `--layout auto` | default: stack if a facecam is found (auto-detected), else crop |
 | `--no-comments` | don't read YouTube comments for timestamps like "3:45 LMAO" |
 | `--no-bleep` | don't bleep swears in the first 5 s |
+| `--find-only` | only find moments: preview picture per moment + moments.txt, no clips |
 | `--no-heatmap` | don't use YouTube's Most replayed graph |
 | `--keep-game-subs` | crop/stack: keep the bottom of the game picture (by default it's trimmed so the game's own subtitles don't show twice) |
 | `--no-censor` | show swear words in captions (default hides them: `F**K`) |

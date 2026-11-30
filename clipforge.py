@@ -272,7 +272,8 @@ def _signal_frames(path: str, vf: str, start=None, dur=None) -> list[dict]:
     return frames
 
 
-def gameplay_stats(path: str, start: float | None = None, dur: float | None = None) -> dict | None:
+def gameplay_stats(path: str, start: float | None = None, dur: float | None = None,
+                   cam: str | None = None) -> dict | None:
     """How much is actually happening on screen: motion (YDIF), black/loading frames, cutscene letterbox."""
     fr = _signal_frames(path, "fps=5,scale=160:-2", start, dur)[1:]
     if not fr:
@@ -286,10 +287,16 @@ def gameplay_stats(path: str, start: float | None = None, dur: float | None = No
     letterbox = float(np.mean(bmax < 28)) if float(np.mean(yavg)) > 30 else 0.0
     # calibrated on real GTA streams (96 px, 4 fps): gameplay camera moving ~27-37, maps 6-16, menus ~6,
     # credits ~9, static cutscene shots ~1; maps/menus/browser are also flat or very bright
-    sf = screen_frames(path, start, dur)
+    sf = screen_frames(path, start, dur, cam=cam)
+    reaction = None
     if sf:
         action = float(np.mean([f["diff"] >= 15 for f in sf]))
-        ui = float(np.mean([(f["flat"] > 0.3) or (f["bright"] > 170 and f["diff"] < 15) for f in sf]))
+        # maps, menus, browser/Discord UI, loading art, and dark/night stretches where nothing moves
+        ui = float(np.mean([(f["flat"] > 0.3) or (f["bright"] > 170 and f["diff"] < 15)
+                            or (f["bright"] < 45 and f["diff"] < 15) for f in sf]))
+        if "cam" in sf[0]:
+            cm = np.array([f["cam"] for f in sf])
+            reaction = float(np.percentile(cm, 75))   # streamer leaning in / yelling / laughing
         run_, longest = 0, 0
         for f in sf:   # longest stretch with no real camera movement
             run_ = run_ + 1 if f["diff"] < 15 else 0
@@ -298,7 +305,7 @@ def gameplay_stats(path: str, start: float | None = None, dur: float | None = No
     else:
         action, ui, dead = 0.5, 0.0, 0.0
     # calibrated on real GTA streams (5 fps, 160 px): map/menu screens ~0-5, gameplay ~15-50
-    return {"action": action, "ui": ui, "dead_s": dead,
+    return {"action": action, "ui": ui, "dead_s": dead, "reaction": reaction,
             "ydif": float(ydif.mean()), "still": float(np.mean(ydif < 3.0)),
             "black": float(np.mean(yavg < 22)), "letterbox": letterbox}
 
@@ -371,9 +378,11 @@ def detect_facecam(path: str, start: float | None = None, dur: float | None = No
     return f"{bx:.3f}:{by:.3f}:{bw:.3f}:{bh:.3f}"
 
 
-def screen_frames(path: str, start: float | None = None, dur: float | None = None, fps: float = 4.0):
-    """Tiny grey frames (96x54) -> per frame: motion (mean abs diff), flat (share of 8x8 blocks with almost no
-    texture: maps, menus, browser/Discord UI, loading art) and brightness."""
+def screen_frames(path: str, start: float | None = None, dur: float | None = None, fps: float = 4.0,
+                  cam: str | None = None):
+    """Tiny grey frames (96x54) -> per frame: motion (mean abs diff, outside the facecam), flat (share of 8x8
+    blocks with almost no texture: maps, menus, browser/Discord UI, loading art), brightness, and - if a facecam
+    box is given - how much the streamer moves (reaction)."""
     cmd = [FFMPEG, "-v", "error"]
     if start is not None:
         cmd += ["-ss", f"{max(0.0, start):.3f}"]
@@ -385,12 +394,24 @@ def screen_frames(path: str, start: float | None = None, dur: float | None = Non
     if n < 2:
         return []
     fr = np.frombuffer(raw[:n * 96 * 54], np.uint8).reshape(n, 54, 96).astype(np.float32)
+    mask = np.ones((54, 96), bool)
+    box = None
+    if cam:
+        try:
+            bx, by, bw, bh = (float(v) for v in cam.split(":"))
+            box = (int(by * 54), int((by + bh) * 54), int(bx * 96), int((bx + bw) * 96))
+            mask[box[0]:box[1], box[2]:box[3]] = False
+        except ValueError:
+            box = None
     out = []
     for i in range(n):
         blocks = fr[i, :48, :96].reshape(6, 8, 12, 8).swapaxes(1, 2).reshape(72, 64)
         flat = float(np.mean(blocks.std(axis=1) < 3.0))
-        diff = float(np.abs(fr[i] - fr[i - 1]).mean()) if i else 0.0
-        out.append({"t": i / fps, "diff": diff, "flat": flat, "bright": float(fr[i].mean())})
+        d = np.abs(fr[i] - fr[i - 1]) if i else np.zeros((54, 96), np.float32)
+        f = {"t": i / fps, "diff": float(d[mask].mean()), "flat": flat, "bright": float(fr[i][mask].mean())}
+        if box and box[1] > box[0] and box[3] > box[2]:
+            f["cam"] = float(d[box[0]:box[1], box[2]:box[3]].mean())
+        out.append(f)
     return out[1:]
 
 
@@ -412,6 +433,12 @@ def gameplay_factor(st: dict | None) -> tuple[float, str]:
     if st["letterbox"] > 0.6:
         g *= 0.5
         why = why or "cutscene (black bars)"
+    r = st.get("reaction")
+    if r is not None:
+        # facecam movement: calm streamer (cutscene, dialogue, map) ~10, reacting ~25+ (calibrated on Kai)
+        g *= 0.45 + 0.75 * min(r / 25.0, 1.0)
+        if r < 12 and not why:
+            why = "streamer barely reacting (cutscene / dialogue?)"
     return g, why
 
 
@@ -489,7 +516,10 @@ def comment_mentions(src: str, meta: dict, max_comments: int = 300) -> list[tupl
         log("  reading top comments for timestamps ...")
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(src, download=False) or {}
-        return parse_comment_mentions(info.get("comments") or [], float(meta.get("duration") or 0))
+        cms = info.get("comments") or []
+        found = parse_comment_mentions(cms, float(meta.get("duration") or 0))
+        log(f"  comments: read {len(cms)}, {len(found)} timestamp mention(s)")
+        return found
     except Exception as e:
         log(f"  (comments not available: {type(e).__name__})")
         return []
@@ -506,6 +536,13 @@ def parse_comment_mentions(comments: list, total: float) -> list[tuple[float, fl
             if 0 < t and (not total or t < total) and int(se) < 60:
                 out.append((float(t), 1.0 + float(np.log1p(likes)), text[:80]))
     return out
+
+
+def is_edited_upload(meta: dict) -> bool:
+    """A normal edited YouTube video (not a stream recording): heatmap peaks are often story beats."""
+    live = (meta.get("live_status") or "").lower()
+    return not meta.get("was_live") and live not in ("was_live", "is_live", "post_live") and \
+        "twitch" not in (meta.get("extractor_key") or "").lower() and float(meta.get("duration") or 0) < 3 * 3600
 
 
 def viewer_moments(meta: dict, mentions: list, n: int, length: float, start=None, end=None):
@@ -528,7 +565,8 @@ def viewer_moments(meta: dict, mentions: list, n: int, length: float, start=None
     C = np.convolve(C, k / k.sum(), mode="same")
     if C.max() > 0:
         C = C / C.max()
-    combo = (H + 0.6 * C) if hm else C
+    edited = is_edited_upload(meta)
+    combo = ((0.7 if edited else 1.0) * H + (1.5 if edited else 0.6) * C) if hm else C
     lo = int(max(20.0, 0.02 * total))
     combo[:lo] = 0
     combo[:int(min(1200.0, 0.1 * total))] *= 0.6   # stream intros: just chatting / reacting to other videos
@@ -1679,6 +1717,10 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
     length = min(args.length, dur)
     min_len, max_len = min(args.min_len, length), max(args.max_len, length)
 
+    cam_box = args.facecam if (args.facecam and re.fullmatch(r"[\d.]+:[\d.]+:[\d.]+:[\d.]+", args.facecam)
+                               and all(float(v) <= 1 for v in args.facecam.split(":"))) else None
+    if cam_box is None and args.layout in ("auto", "stack"):
+        cam_box = detect_facecam(src)
     log("Step 1/4  analysing audio + scenes ...")
     if info["has_audio"]:
         loud, bright, boom = analyze_audio(src, dur)
@@ -1711,7 +1753,8 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
     alert_duplicates(cands, bands_here, offset)
     if args.motion_check:
         for c in cands:
-            apply_gameplay(c, gameplay_stats(src, c.peak - MOTION_BEFORE, MOTION_BEFORE + MOTION_AFTER), offset)
+            apply_gameplay(c, gameplay_stats(src, c.peak - MOTION_BEFORE, MOTION_BEFORE + MOTION_AFTER,
+                                             cam=cam_box), offset)
     cands.sort(key=lambda c: c.score, reverse=True)
     final: list[Clip] = []
     for c in cands:
@@ -1760,11 +1803,27 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
     if args.order == "time":
         final.sort(key=lambda c: c.start)
 
+    if args.find_only:
+        res = []
+        for c in final:
+            abs_t = offset + c.start
+            hms = fmt_time(abs_t).split(".")[0]
+            name = f"moment_{hms.replace(':', '-')}"
+            sheet = outdir / f"{name}.jpg"
+            run([FFMPEG, "-y", "-v", "error", "-ss", f"{c.start:.2f}", "-t", f"{max(1.0, c.end - c.start):.2f}",
+                 "-i", src, "-vf", f"fps=10/{max(1.0, c.end - c.start):.2f},scale=256:-2,tile=5x2",
+                 "-frames:v", "1", "-q:v", "3", str(sheet)])
+            quote = next((x for _, _, x in c.segments if 2 <= len(x.split()) <= 12), "")
+            with open(outdir / "moments.txt", "a", encoding="utf-8-sig") as fh:
+                fh.write(f"{hms}   ({c.dur:.0f}s)   score {c.score:.2f}   "
+                         f"{', '.join(c.hype_hits) or '-'}   {quote[:70]}\n")
+            log(f"  moment {hms}: {sheet.name}")
+        return res
     clip_args = args
     if args.layout == "auto" or (args.layout == "stack" and not args.facecam):
         import copy
         clip_args = copy.copy(args)
-        box = detect_facecam(src) if not args.facecam else args.facecam
+        box = cam_box or args.facecam
         clip_args.layout, clip_args.facecam = ("stack", box) if box else ("crop", None)
         log(f"  facecam {'found at ' + box + ' -> stack layout' if box else 'not found -> crop layout'}")
     log(f"Step 4/4  rendering {len(final)} clip(s) (layout={clip_args.layout}) ...")
@@ -1792,6 +1851,9 @@ def main(argv=None):
     ap.add_argument("-o", "--out", default="clips_out", help="output folder (default: clips_out)")
     ap.add_argument("-n", "--num", type=int, default=5, help="number of clips (default 5)")
     ap.add_argument("--length", type=float, default=30, help="target clip length seconds (default 30)")
+    ap.add_argument("--find-only", action="store_true",
+                    help="only FIND the best moments: saves a preview grid per moment + moments.txt (fast, no clips). "
+                         "Then put the timestamps you like into --moments to make just those clips")
     ap.add_argument("--fixed-length", action="store_true",
                     help="always use --length; by default clips end ~1.5 s after the reaction dies down (8-35 s)")
     ap.add_argument("--min-len", type=float, default=15)
@@ -1879,6 +1941,8 @@ def main(argv=None):
 
     outdir = Path(args.out).resolve()
     outdir.mkdir(parents=True, exist_ok=True)
+    if args.find_only:
+        (outdir / "moments.txt").unlink(missing_ok=True)   # fresh list each run (our own generated file)
     temp_base = outdir / ".clipforge_temp"
     temp_base.mkdir(exist_ok=True)
     clean_leftovers(temp_base)
@@ -1922,7 +1986,8 @@ def main(argv=None):
             log("Viewers' best moments (Most replayed + comment timestamps): " +
                 ", ".join(f"{fmt_time(t).split('.')[0]} ({v:.0%})" for t, v in hm))
             log(f"Downloading only ~{b + a:.0f}s of video around each of {len(hm)} moments")
-            jobs = [(max(0.0, t - b), t + a, 1, t, 0.0, 1.0, max(20.0, w / 2)) for t, _ in hm]
+            pull = 0.5 if is_edited_upload(fetch_meta(src_in)) else 1.0
+            jobs = [(max(0.0, t - b), t + a, 1, t, 0.0, pull, max(20.0, w / 2)) for t, _ in hm]
         elif is_url and pick_mode(args, src_in) == "smart":
             found = smart_scan(args, tr, src_in, workdir, parse_time(args.start), parse_time(args.end))
             if not found:
@@ -1963,6 +2028,10 @@ def main(argv=None):
             plats = list(PLATFORMS) if args.platform == "all" else [args.platform]
             for f in build_finals(outputs, durs, plats, outdir, workdir):
                 log(f"Final video: {f}")
+        if args.find_only:
+            log(f"Done! Moments saved as preview grids in {outdir.resolve()} (see moments.txt). "
+                f"Put the timestamps you like into Timestamps to make those clips.")
+            return
         (outdir / "clips.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
         log(f"Done! {len(outputs)} clip(s) in {outdir.resolve()}")
     finally:

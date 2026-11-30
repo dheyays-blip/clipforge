@@ -89,6 +89,12 @@ jobs:
           ./ffmpeg.exe -y -v error -f lavfi -i "color=c=black:s=1280x720:r=30:d=6" ci_black.mp4
           python -c "import clipforge as c; lb=c.gameplay_factor(c.gameplay_stats('ci_letterbox.mp4'))[0]; bl=c.gameplay_factor(c.gameplay_stats('ci_black.mp4'))[0]; print('letterbox factor', lb, 'black factor', bl); assert lb < 0.6 and bl < 0.2"
           if ($LASTEXITCODE -ne 0) { throw "gameplay detectors (cutscene bars / black screen) failed" }
+          # find-only mode: preview grids + moments.txt, no clips
+          python clipforge.py ci_test.mp4 -n 2 --no-captions --find-only -o ci_find
+          if ($LASTEXITCODE -ne 0) { throw "find-only mode failed" }
+          if (!(Test-Path ci_find/moments.txt)) { throw "moments.txt missing" }
+          if (@(Get-ChildItem ci_find -Filter "moment_*.jpg").Count -lt 2) { throw "moment previews missing" }
+          if (@(Get-ChildItem ci_find -Filter "clip_*.mp4").Count -ne 0) { throw "find-only should not render clips" }
           $c1 = @(Get-ChildItem ci_out1 -Filter "clip_*.mp4").Count
           $c2 = @(Get-ChildItem ci_out2 -Filter "clip_*.mp4").Count
           $f2 = @(Get-ChildItem ci_out2 -Filter "FINAL_*.mp4").Count
