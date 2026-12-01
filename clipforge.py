@@ -382,8 +382,18 @@ def detect_facecam(path: str, start: float | None = None, dur: float | None = No
         cx, cy = f[0] + f[2] / 2, f[1] + f[3] / 2
         grp = [g for g in faces if abs(g[0] + g[2] / 2 - cx) < 0.04 and abs(g[1] + g[3] / 2 - cy) < 0.06]
         groups.append(grp)
-    need = max(2, int(samples * 0.3))
-    good = [g for g in groups if len({x[4] for x in g}) >= need]
+    need = max(3, int(samples * 0.6))   # a real facecam overlay is there in most frames ...
+    good = []
+    for g in groups:
+        if len({x[4] for x in g}) < need:
+            continue
+        cxs = [x[0] + x[2] / 2 for x in g]
+        cys = [x[1] + x[3] / 2 for x in g]
+        if np.std(cxs) > 0.015 or np.std(cys) > 0.02:   # ... and does not move (IRL faces do)
+            continue
+        if float(np.median([x[2] for x in g])) > 0.10:    # overlay faces are small; big = IRL / camera content
+            continue
+        good.append(g)
     if not good:
         return None
     # two cams (streamer + guest)? the main streamer's cam is the bigger one
@@ -1181,11 +1191,15 @@ SWEARS = ["motherfucker", "motherfucking", "fucking", "fucked", "fucker", "fuck"
           "damn", "goddamn", "whore", "slut"]
 
 
+SLURS = re.compile(r"(?i)\b(n[i1]gg(a|as|az|er|ers|ah)|f[a@]gg?(ot|ots|s)?|retard(s|ed)?|chinks?|spics?|kikes?)\b")
+
+
 def censor(text: str) -> str:
     """'WHAT THE FUCK' -> 'WHAT THE F**K' (keeps first + last letter)."""
     def rep(m):
         w = m.group(0)
         return w if len(w) <= 2 else w[0] + "*" * (len(w) - 2) + w[-1]
+    text = re.sub(r"\s{2,}", " ", SLURS.sub("", text)).strip()   # slurs: gone entirely, never starred
     pat = r"(?i)\b(" + "|".join(sorted(SWEARS, key=len, reverse=True)) + r")\b"
     out = re.sub(pat, rep, text)
     # also catch swears glued to other letters, e.g. 'FUCKIN'
@@ -1227,7 +1241,7 @@ def find_memes(words, start, D, avoid=(), max_events=2, gap=5.0):
     return out
 
 
-SOURCE_INFO = {"who": "", "game": ""}   # filled from the link's metadata (channel, game)
+SOURCE_INFO = {"who": "", "game": "", "irl": False}   # filled from the link's metadata
 
 
 def detect_game(title: str) -> str:
@@ -1377,6 +1391,7 @@ def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, wo
     words = [w for w in words if w[2]]
     if clean:
         words = [(a, b, censor(t)) for a, b, t in words]
+        words = [w for w in words if w[2]]
         title = censor(title) if title else title
     chunks, cur = [], []
     for w in words:
@@ -1495,7 +1510,7 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
 
     title = args.title if args.title else (make_title(clip, idx) if args.auto_title else "")
     name_for_file = title or make_title(clip, idx)
-    outro = args.outro or ""
+    outro = "" if args.compile else (args.outro or "")   # compilations: outro card at the end only
     if args.censor and title:
         title = censor(title)
 
@@ -1808,8 +1823,23 @@ def concat(clips: list[Path], out: Path, workdir: Path) -> Path:
 
 
 COUNTRIES = ["China", "Japan", "Korea", "Brazil", "India", "Dubai", "Mexico", "Germany", "London", "Paris",
+             "Malaysia", "Singapore", "Taiwan", "Cambodia", "Pakistan", "Bangladesh", "Netherlands", "Poland",
+             "Chile", "Peru", "Kenya", "Morocco",
              "France", "Spain", "Italy", "Australia", "Nigeria", "Ghana", "Africa", "Egypt", "Thailand", "Vietnam",
              "Philippines", "Indonesia", "Argentina", "Colombia", "Portugal", "Norway", "Sweden", "Russia", "Canada"]
+
+
+CONTINENT = {"Asia": {"China", "Japan", "Korea", "India", "Dubai", "Thailand", "Vietnam", "Philippines", "Indonesia",
+                      "Malaysia", "Singapore", "Taiwan", "Cambodia", "Pakistan", "Bangladesh"},
+             "Europe": {"Germany", "London", "Paris", "France", "Spain", "Italy", "Portugal", "Norway", "Sweden",
+                        "Russia", "Netherlands", "Poland"},
+             "South America": {"Brazil", "Argentina", "Colombia", "Chile", "Peru"},
+             "Africa": {"Nigeria", "Ghana", "Africa", "Egypt", "Kenya", "Morocco"}}
+
+
+def continent_of(places: list) -> str:
+    conts = {next((c for c, members in CONTINENT.items() if p in members), None) for p in places}
+    return conts.pop() if len(conts) == 1 and None not in conts else ""
 
 
 def moment_line(k: int, m: dict, total_n: int, fmt: str) -> str:
@@ -1859,7 +1889,8 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
         m["place"] = next((c for c in COUNTRIES if c.lower() in (m.get("title") or "").lower()), "")
     whos = list(dict.fromkeys(m["who"] for m in chosen if m["who"]))
     games = list(dict.fromkeys(m["game"] for m in chosen if m["game"]))
-    place = next((m["place"] for m in chosen if m["place"]), "")
+    places = list(dict.fromkeys(m["place"] for m in chosen if m["place"]))
+    place = places[0] if len(places) == 1 else continent_of(places)
     who1 = whos[0] if len(whos) == 1 else "Streamer"
     if fmt == "top5":
         title = f"Ranking {who1}'s Craziest Moments 😭 Which one is #1? 👇"
@@ -1905,8 +1936,21 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
         return name
 
     def say(text, name):
-        f = tts(text, workdir / name, voice, mood="hype") if narrator else None
-        return (f, probe(str(f))["duration"]) if f else (None, 0.0)
+        if not narrator:
+            return None, 0.0
+        f = tts(text, workdir / name, voice, mood="hype")
+        if not f:
+            raise RuntimeError(f"Narrator voice failed for '{text}'. The natural voices need internet - "
+                               f"check the connection, or untick Narrator.")
+        d_ = probe(str(f))["duration"]
+        log(f"  narrator {name.replace('_vo', '')}: {d_:.1f}s {Path(f).suffix[1:]} OK - \"{text}\"")
+        return f, d_
+
+    def pcm(path, a, d_):
+        raw = subprocess.run(**NOWIN, args=[FFMPEG, "-v", "error", "-ss", f"{a:.2f}", "-t", f"{d_:.2f}", "-i",
+                                            str(path), "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"],
+                             capture_output=True).stdout
+        return np.frombuffer(raw, np.int16).astype(np.float32) / 32768
 
     def card(src_clip: Path, at: float, text_big: str, line: str, name: str) -> Path:
         """Freeze-frame card (blurred, darkened) with big text, narrator speaking over it."""
@@ -1923,7 +1967,7 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
                 ["-f", "lavfi", "-t", f"{d:.2f}", "-i", "anullsrc=r=48000:cl=stereo"])
         cmd += ["-filter_complex", f"[0:v]scale={W}:{H},boxblur=14:2,eq=brightness=-0.25,ass={name}.ass,"
                                    f"format=yuv420p[v];[1:a]aresample=48000,apad=whole_dur={d:.2f},"
-                                   f"volume=1.5[a]", "-map", "[v]", "-map", "[a]", "-t", f"{d:.2f}", *enc,
+                                   f"volume=2.4,alimiter=limit=0.95[a]", "-map", "[v]", "-map", "[a]", "-t", f"{d:.2f}", *enc,
                 str(out_c.resolve())]
         run(cmd, cwd=str(workdir))
         return out_c
@@ -1944,17 +1988,28 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
         cmd = [FFMPEG, "-y", "-v", "error", "-i", str(Path(m["file"]).resolve())]
         if voice_f:
             # narrator right at the start (the setup part), stream audio ducked under it, full volume for the moment
+            # HARD duck: the stream drops to -20 dB while the narrator talks (IRL crowds are loud), then back
+            # to full volume for the moment itself; the voice is boosted and limited so it is always clear
+            a0, a1 = 0.08, 0.12 + vd + 0.15
             cmd += ["-i", str(Path(voice_f).resolve()), "-filter_complex",
                     f"[0:v]ass=seg{i}.ass,format=yuv420p[v];"
-                    f"[1:a]aresample=48000,aformat=channel_layouts=stereo,adelay=120|120,volume=1.6,"
-                    f"apad=whole_dur={m['dur']:.2f},asplit=2[vo][key];"
-                    f"[0:a][key]sidechaincompress=threshold=0.02:ratio=10:attack=10:release=300[duck];"
-                    f"[duck][vo]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.9[a]",
+                    f"[0:a]aresample=48000,aformat=channel_layouts=stereo,"
+                    f"volume=enable='between(t,{a0:.2f},{a1:.2f})':volume=0.1[duck];"
+                    f"[1:a]aresample=48000,aformat=channel_layouts=stereo,adelay=120|120,volume=2.4,"
+                    f"apad=whole_dur={m['dur']:.2f}[vo];"
+                    f"[duck][vo]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]",
                     "-map", "[v]", "-map", "[a]"]
         else:
             cmd += ["-vf", f"ass=seg{i}.ass,format=yuv420p"]
         cmd += [*enc, str(seg.resolve())]
         run(cmd, cwd=str(workdir))
+        if voice_f:   # self-check: the narrated segment must actually differ from the original while it talks
+            x, y = pcm(m["file"], 0.2, max(0.5, vd - 0.1)), pcm(seg, 0.2, max(0.5, vd - 0.1))
+            k = min(len(x), len(y))
+            vo = pcm(voice_f, 0.0, max(0.5, vd - 0.1))
+            ok = k > 100 and float(np.sqrt(np.mean((y[:k] - x[:k] * 0.1) ** 2))) > 0.3 * float(np.sqrt(np.mean(vo ** 2)) + 1e-6)
+            if not ok:
+                log(f"  WARNING: narrator line {i + 1} does not seem to be audible in the output - please report this")
         pieces.append(seg)
     if narrator:
         last = chosen[-1]["file"]
@@ -2076,8 +2131,10 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
 
     cam_box = args.facecam if (args.facecam and re.fullmatch(r"[\d.]+:[\d.]+:[\d.]+:[\d.]+", args.facecam)
                                and all(float(v) <= 1 for v in args.facecam.split(":"))) else None
-    if cam_box is None and args.layout in ("auto", "stack"):
+    if cam_box is None and args.layout in ("auto", "stack") and not SOURCE_INFO.get("irl"):
         cam_box = detect_facecam(src)
+    if SOURCE_INFO.get("irl") and args.layout == "auto":
+        log("  IRL stream (no game): clean full-screen 9:16 crop, no facecam split")
     log("Step 1/4  analysing audio + scenes ...")
     if info["has_audio"]:
         loud, bright, boom = analyze_audio(src, dur)
@@ -2133,9 +2190,10 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
                 i += 1
             if end_t is None:
                 end_t = c.end
-            if args.compile:   # compilation segment: ~3-5 s setup, the moment, a few s of reaction, cut
-                c.start = max(c.start, c.peak - 5.0)
-                c.end = min(max(end_t, c.peak + 3.0), c.peak + 8.0, c.start + args.max_len, dur)
+            if args.compile:   # compilation moment: short lead-in, centred on the peak, your clip length
+                L = args.length
+                c.start = max(0.0, c.peak - min(6.0, 0.3 * L))
+                c.end = min(max(end_t, c.start + L), c.start + args.max_len, dur)
             else:
                 c.start = max(c.start, c.peak - 10.0)          # short build-up, get to the point
                 c.end = min(max(end_t, c.peak + 3.0), c.start + 35.0, dur)
@@ -2168,7 +2226,7 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
         who = SOURCE_INFO["who"] or "video"
         tag = re.sub(r"[^\w]+", "_", who.lower()).strip("_")[:20] or "video"
         for c in final:
-            abs_t = offset + c.start
+            abs_t = offset + c.peak          # the moment itself (not the clip start) - re-runs lock onto it
             hms = fmt_time(abs_t).split(".")[0]
             sheet = outdir / f"moment_{tag}_{hms.replace(':', '-')}.jpg"
             run([FFMPEG, "-y", "-v", "error", "-ss", f"{c.start:.2f}", "-t", f"{max(1.0, c.end - c.start):.2f}",
@@ -2334,8 +2392,9 @@ def main(argv=None):
                 log(f"'{val}' in 'scan {'from' if name == 'start' else 'to'}' is not a time like 1:00:00 - ignored"
                     + (" (put links in the Streams / videos box)" if re.match(r"^https?://", str(val).strip()) else ""))
                 setattr(args, name, None)
-    if args.compile:   # compilation segments are short: ~8-15 s each
-        args.length, args.max_len, args.min_len = 12.0, 15.0, 8.0
+    if args.compile:   # compilation moments: your Clip length, kept between 15 and 30 s
+        args.length = min(max(args.length, 15.0), 30.0)
+        args.max_len, args.min_len = args.length + 5.0, 10.0
 
     for exe in (FFMPEG, FFPROBE):
         if not shutil.which(exe):
@@ -2401,18 +2460,25 @@ def main(argv=None):
                 moments = [url_t]
                 log(f"Timestamp found in link: {fmt_time(url_t)}")
             is_url = bool(re.match(r"^https?://", src_in))
-            SOURCE_INFO["who"], SOURCE_INFO["game"] = "", ""
+            SOURCE_INFO["who"], SOURCE_INFO["game"], SOURCE_INFO["irl"] = "", "", False
             if is_url:
                 try:
                     _m = fetch_meta(src_in)
                     SOURCE_INFO["who"] = (_m.get("uploader") or _m.get("channel") or "")[:24]
                     SOURCE_INFO["game"] = detect_game(_m.get("title") or "")
+                    _t = (_m.get("title") or "").lower()
+                    SOURCE_INFO["irl"] = not SOURCE_INFO["game"] and (
+                        bool(re.search(r"\birl\b|tour|walking|street|vlog|live in", _t))
+                        or any(c_.lower() in _t for c_ in COUNTRIES))
                 except Exception:
                     pass
             if moments:
                 log(f"Moment mode: {len(moments)} timestamp(s) -> 1 clip each, downloading only "
                     f"{args.before:.0f}s before / {args.after:.0f}s after each one")
-                jobs = [(max(0.0, m - args.before), m + args.after, 1, m, 8.0, 3.0, 20.0) for m in moments]
+                if args.keep_order:   # picked in the app: the time IS the peak -> stay on it
+                    jobs = [(max(0.0, m - 40), m + 40, 1, m, 0.0, 8.0, 5.0) for m in moments]
+                else:                 # typed / Twitch-clip times usually point a bit BEFORE the action
+                    jobs = [(max(0.0, m - args.before), m + args.after, 1, m, 8.0, 3.0, 20.0) for m in moments]
             elif is_url and args.heatmap and float(fetch_meta(src_in).get("duration") or 0) < 6 * 3600 and \
                     (hm := viewer_moments(
                     fetch_meta(src_in), comment_mentions(src_in, fetch_meta(src_in)) if args.comments else [],

@@ -85,6 +85,12 @@ def test_bad_scan_range_is_ignored():
     assert "is not a time" in buf.getvalue()
 
 
+def test_slurs_removed_not_starred():
+    assert c.censor("NO NO NIGGA") == "NO NO"
+    assert c.censor("spicy food") == "spicy food" and c.censor("chinatown") == "chinatown"
+    assert c.censor("what the fuck") == "what the f**k"
+
+
 def test_censor():
     assert c.censor("WHAT THE FUCK") == "WHAT THE F**K"
     assert c.censor("assassin class") == "assassin class"
