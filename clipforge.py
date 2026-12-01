@@ -154,6 +154,29 @@ def parse_time(t) -> float | None:
     return sec
 
 
+def parse_sources(text: str) -> list[tuple[str, list[float]]]:
+    """One source per line: 'https://... | 3:00:35, 1:22:10' (timestamps optional, after '|' or spaces).
+    Several bare links on one line also work. A local file path (may contain spaces) is one source."""
+    out = []
+    for line in [l.strip() for l in text.strip().splitlines() if l.strip()]:
+        if not re.match(r"^https?://", line):
+            path, _, ts = line.partition("|")
+            out.append((path.strip(), parse_moments(ts) if ts.strip() else []))
+            continue
+        if "|" in line:
+            link, _, ts = line.partition("|")
+            out.append((link.strip(), parse_moments(ts)))
+            continue
+        parts = line.split()
+        links = [p for p in parts if re.match(r"^https?://", p)]
+        rest = " ".join(p for p in parts if not re.match(r"^https?://", p))
+        if len(links) > 1:
+            out += [(l, []) for l in links]
+        else:
+            out.append((links[0], parse_moments(rest) if rest else []))
+    return out or [(text.strip(), [])]
+
+
 def split_url_time(src: str):
     """'https://twitch.tv/videos/1?t=3h0m35s,' -> ('https://twitch.tv/videos/1', 10835.0)"""
     from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
@@ -639,6 +662,36 @@ def chat_rate(src: str, meta: dict, workdir: Path, n_hops: int, offset: float = 
         return None
 
 
+def marathon_windows(meta: dict, args, src: str):
+    """Very long VODs (6 h+): the Most replayed graph's segments are 4-15 min wide - too coarse to cut from,
+    but good for choosing WHERE to listen. Scan the top graph segments + comment hotspots instead of all 24 h."""
+    total = float(meta.get("duration") or 0)
+    if total < 6 * 3600 or args.start or args.end:
+        return None
+    hm = meta.get("heatmap") or []
+    wins = []
+    if hm:
+        seg = total / len(hm)
+        top = sorted(hm, key=lambda h: float(h.get("value") or 0), reverse=True)[:max(6, args.num * 3)]
+        wins += [(max(0.0, float(h["start_time"]) - 60), min(total, float(h["end_time"]) + 60)) for h in top]
+    if args.comments:
+        for t, _, _ in comment_mentions(src, meta)[:40]:
+            wins.append((max(0.0, t - 180), min(total, t + 180)))
+    if not wins:
+        return None
+    wins.sort()
+    merged = [list(wins[0])]
+    for a, b in wins[1:]:
+        if a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    scan = sum(b - a for a, b in merged)
+    log(f"Marathon stream ({fmt_time(total).split('.')[0]}): scanning {len(merged)} hot windows "
+        f"({fmt_time(scan).split('.')[0]}) picked from Most replayed + comments, not the whole stream")
+    return [tuple(w) for w in merged]
+
+
 def pick_mode(args, src: str) -> str:
     """'smart' (audio-first, for long Twitch/Kick streams) or 'full' (download + scan, for short videos)."""
     if args.mode in ("smart", "twitch"):
@@ -688,59 +741,145 @@ def preview_stats(src: str, t: float, workdir: Path) -> dict | None:
         return None
 
 
-def smart_scan(args, tr, src: str, workdir: Path, start=None, end=None) -> list[float]:
+def _download_audio(src: str, a: float, b: float, workdir: Path, name: str) -> Path | None:
+    import yt_dlp
+    from yt_dlp.utils import download_range_func
+    opts = {"format": "ba/bestaudio/worst", "outtmpl": str(workdir / f"{name}.%(ext)s"), "quiet": True,
+            "noprogress": True, "download_ranges": download_range_func(None, [(max(0.0, a), b)])}
+    if os.path.isabs(FFMPEG):
+        opts["ffmpeg_location"] = str(Path(FFMPEG).parent)
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.download([src])
+    files = [f for f in workdir.glob(name + ".*") if not f.name.endswith((".part", ".ytdl"))]
+    return files[0] if files else None
+
+
+def _sig(bands, peak_rel):
+    i0, i1 = int((peak_rel - 0.5) / HOP), int((peak_rel + 1.5) / HOP)
+    seg = bands[max(0, i0):max(0, i1)] if bands is not None else []
+    if len(seg) < 3:
+        return None
+    v = (seg - seg.mean()).ravel()
+    return v / (np.linalg.norm(v) + 1e-9)
+
+
+def smart_scan(args, tr, src: str, workdir: Path, start=None, end=None, windows=None,
+               cache_root: Path | None = None) -> list[float]:
     """Audio-only pass over a long stream: find the best moments without downloading the video.
+    Works in chunks (default 90 min): each chunk's audio is downloaded, analysed, cached in the output folder and
+    deleted - so 24 h marathons fit on a small disk and a rerun resumes from the last finished chunk.
     Returns absolute timestamps (seconds) of the top moments."""
+    import time
     try:
-        import yt_dlp
+        import yt_dlp  # noqa: F401
     except ImportError:
         sys.exit("Smart scan needs yt-dlp (pip install yt-dlp).")
-    log("Smart scan: listening to the stream's audio to find the best moments ...")
     meta = fetch_meta(src)
     total = float(meta.get("duration") or 0)
     s0 = start or 0.0
-    e0 = min(end, total) if (end and total) else (end or total or None)
-    if total:
-        log(f"  '{meta.get('title', '')}' - {fmt_time(total)} long, scanning {fmt_time(s0)} -> "
-            f"{fmt_time(e0 or total)}")
-    length = (e0 or 3600) - s0
-    ensure_space(workdir, 0.09e9 * length / 3600 * 1.3 + 2e8, f"Audio of {fmt_time(length)}")
-    opts = {"format": "ba/bestaudio/worst", "outtmpl": str(workdir / "scan_audio.%(ext)s"),
-            "quiet": True, "noprogress": True}
-    if os.path.isabs(FFMPEG):
-        opts["ffmpeg_location"] = str(Path(FFMPEG).parent)
-    if start is not None or end is not None:
-        from yt_dlp.utils import download_range_func
-        opts["download_ranges"] = download_range_func(None, [(s0, e0 if e0 else float("inf"))])
-    log(f"  downloading audio only (~{0.07 * length / 3600:.2f} GB) ...")
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download([src])
-    files = [f for f in workdir.glob("scan_audio.*") if not f.name.endswith((".part", ".ytdl"))]
-    if not files:
-        sys.exit("Smart scan: audio download failed.")
-    audio = str(files[0])
-    dur = probe(audio)["duration"]
-    loud, bright, boom = analyze_audio(audio, dur)
-    LAST_BANDS_SCAN = LAST_BANDS
-    score, silent = excitement_curve(loud, bright, None, boom)
-    chat = chat_rate(src, meta, workdir, len(score), s0)
-    if chat is not None:
-        score = score + 0.8 * np.clip(robust_z(smooth(chat, 3.0)), -2, 6)
+    e0 = min(end, total) if (end and total) else (end or total or 3600.0)
+    if windows is None:
+        windows = [(s0, e0)]
+    step = max(60.0, args.chunk_min * 60.0)
+    chunks = []
+    for a, b in windows:
+        t = a
+        while t < b - 1:
+            chunks.append((t, min(b, t + step)))
+            t += step
+    scan_len = sum(b - a for a, b in chunks)
+    log(f"Smart scan: '{meta.get('title', '')}' ({fmt_time(total).split('.')[0]}) - listening to "
+        f"{fmt_time(scan_len).split('.')[0]} of audio in {len(chunks)} chunk(s), ~{0.07 * scan_len / 3600:.2f} GB "
+        f"in total but only one chunk on disk at a time")
+    vid = re.sub(r"[^\w-]", "_", str(meta.get("id") or abs(hash(src))))[:60]
+    cache = (cache_root or workdir) / ".clipforge_cache" / vid
+    cache.mkdir(parents=True, exist_ok=True)
+    chat_full = chat_rate(src, meta, workdir, int((total or e0) / HOP) + 1, 0.0)
     n_cand = args.num * 4 if tr else args.num * 3
-    cands = pick_moments(score, dur, n_cand, args.length, gap=20.0)
+    parts, t_start, fresh = [], time.time(), 0
+    for k, (a, b) in enumerate(chunks, 1):
+        cf = cache / f"chunk_{int(a)}_{int(b)}.npz"
+        eta = ""
+        if fresh:
+            left = (time.time() - t_start) / fresh * sum(1 for x, y in chunks[k - 1:]
+                                                         if not (cache / f"chunk_{int(x)}_{int(y)}.npz").exists())
+            eta = f", ~{left / 60:.0f} min left"
+        if cf.exists():
+            log(f"  chunk {k}/{len(chunks)} ({fmt_time(a).split('.')[0]}-{fmt_time(b).split('.')[0]}): "
+                f"already done (resumed)")
+            d = np.load(cf)
+            parts.append((a, d["loud"], d["bright"], d["boom"], d["bands"]))
+        else:
+            log(f"  chunk {k}/{len(chunks)} ({fmt_time(a).split('.')[0]}-{fmt_time(b).split('.')[0]}): "
+                f"downloading + listening{eta}")
+            ensure_space(workdir, 0.09e9 * (b - a) / 3600 * 1.3 + 2e8, f"Audio chunk {k}")
+            f = _download_audio(src, a, b, workdir, f"chunk_{k}")
+            if not f:
+                log(f"  chunk {k}: audio download failed - skipped")
+                continue
+            loud, bright, boom = analyze_audio(str(f), probe(str(f))["duration"])
+            np.savez_compressed(cf, loud=loud, bright=bright, boom=boom, bands=LAST_BANDS)
+            parts.append((a, loud, bright, boom, LAST_BANDS))
+            f.unlink(missing_ok=True)
+            fresh += 1
+    parts = [p_ for p_ in parts if len(p_[1]) >= 10]
+    if not parts:
+        return []
+    # judge all chunks TOGETHER (one loudness scale for the whole stream), then map back to real times
+    loud = np.concatenate([p_[1] for p_ in parts])
+    bright = np.concatenate([p_[2] for p_ in parts])
+    boom = np.concatenate([p_[3] for p_ in parts])
+    bands = np.concatenate([p_[4] for p_ in parts])
+    tvec = np.concatenate([p_[0] + np.arange(len(p_[1])) * HOP for p_ in parts])
+    score, _ = excitement_curve(loud, bright, None, boom)
+    if chat_full is not None:
+        zc = np.clip(robust_z(smooth(chat_full, 3.0)), -2, 6)
+        idx = np.clip((tvec / HOP).astype(int), 0, len(zc) - 1)
+        score = score + 0.8 * zc[idx]
+    # chunk joins (and the very start) create fake jumps: no moments in the first 6 s after a join
+    pos = 0
+    for a_, l_, *_ in parts:
+        prev_end = tvec[pos - 1] + HOP if pos else None
+        if prev_end is None or abs(prev_end - a_) > 1.0:
+            score[pos:pos + int(6 / HOP)] = score.min()
+        pos += len(l_)
+    cands = []
+    for c in pick_moments(score, len(loud) * HOP, n_cand, args.length, gap=20.0):
+        c.sig = _sig(bands, c.peak)
+        i = min(len(tvec) - 1, int(c.peak / HOP))
+        shift = tvec[i] - c.peak
+        c.start, c.end, c.peak = c.start + shift, c.end + shift, c.peak + shift
+        cands.append(c)
+    cands.sort(key=lambda c: c.score, reverse=True)
+    cands = cands[:n_cand]
     if tr:
-        log(f"  checking what was said in the top {len(cands)} moments ...")
+        log(f"  checking what was said in the top {len(cands)} moments (small audio snippets) ...")
         for i, c in enumerate(cands, 1):
             print(f"\r[clipforge]   {i}/{len(cands)}", end="", flush=True)
-            enrich_with_transcript(c, tr, audio, dur, args.min_len, args.max_len, workdir)
+            sa = max(0.0, c.start - 6)
+            f = _download_audio(src, sa, c.end + 6, workdir, f"snip_{i}")
+            if not f:
+                continue
+            sd = probe(str(f))["duration"]
+            c2 = Clip(start=c.start - sa, end=c.end - sa, peak=c.peak - sa, score=c.score)
+            enrich_with_transcript(c2, tr, str(f), sd, args.min_len, args.max_len, workdir)
+            c.score, c.hype_hits, c.text = c2.score, c2.hype_hits, c2.text
+            f.unlink(missing_ok=True)
         print()
-    alert_duplicates(cands, LAST_BANDS_SCAN, s0)
+    # stream alerts: same sound fingerprint as another candidate
+    for c in cands:
+        twins = sum(1 for o in cands if o is not c and c.sig is not None and o.sig is not None
+                    and len(o.sig) == len(c.sig) and float(c.sig @ o.sig) > 0.97)
+        if twins:
+            c.score -= 2.5
+            log(f"  {fmt_time(c.peak).split('.')[0]}: same sound as {twins} other moment(s) (stream alert?) "
+                f"-> ranked down")
     cands.sort(key=lambda c: c.score, reverse=True)
     if args.motion_check:
         probe_n = min(len(cands), args.num * 3)
         log(f"  checking the gameplay in the top {probe_n} moments (tiny 160p previews) ...")
         for c in cands[:probe_n]:
-            apply_gameplay(c, preview_stats(src, s0 + c.peak, workdir), s0)
+            apply_gameplay(c, preview_stats(src, c.peak, workdir), 0.0)
         cands = cands[:probe_n]   # only moments whose gameplay we actually checked
         cands.sort(key=lambda c: c.score, reverse=True)
     chosen = []
@@ -749,9 +888,7 @@ def smart_scan(args, tr, src: str, workdir: Path, start=None, end=None) -> list[
             chosen.append(c)
         if len(chosen) >= args.num:
             break
-    for f in files:
-        f.unlink(missing_ok=True)
-    moments = sorted(s0 + c.peak for c in chosen)
+    moments = sorted(c.peak for c in chosen)
     log("  best moments found: " + ", ".join(fmt_time(m).split(".")[0] for m in moments))
     return moments
 
@@ -906,6 +1043,7 @@ class Clip:
     hype_hits: list = field(default_factory=list)
     motion: float | None = None
     cold_open: bool = False
+    sig: object = None
 
     @property
     def dur(self):
@@ -956,6 +1094,9 @@ class Transcriber:
                 device, ctype = "cuda", "float16"
         except Exception:
             pass
+        if device == "cpu" and model_name.startswith(("medium", "large")) and not os.environ.get("CLIPFORGE_FORCE_MODEL"):
+            log(f"  '{model_name}' is very slow without a graphics card (~5 min per 30 s here) -> using 'base'")
+            model_name = "base"
         log(f"Loading Whisper '{model_name}' on {device} (first time: downloads the model, can take a few "
             f"minutes with no progress shown) ...")
         self.model = WhisperModel(model_name, device=device, compute_type=ctype)
@@ -1134,11 +1275,15 @@ def tts(text: str, out: Path, voice: str, mood: str = "normal") -> Path | None:
         import asyncio
         import edge_tts
         p = out.with_suffix(".mp3")
-        rate, pitch = ("-6%", "-4Hz") if mood == "mysterious" else ("+6%", "+0Hz")
+        rate, pitch = {"mysterious": ("-6%", "-4Hz"), "hype": ("+10%", "+2Hz")}.get(mood, ("+6%", "+0Hz"))
         asyncio.run(edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).save(str(p)))
         if p.exists() and p.stat().st_size > 1000:
             return p
     except Exception as e:  # offline or not installed
+        try:
+            out.with_suffix(".mp3").unlink(missing_ok=True)   # no empty leftovers
+        except OSError:
+            pass
         if _EDGE_OK:
             log(f"  edge-tts unavailable ({type(e).__name__}), using offline voice instead")
         _EDGE_OK = False
@@ -1190,11 +1335,11 @@ def ass_clean(s: str) -> str:
 
 
 def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, words_per_line=3,
-              clean=True, comments=None, layout="blur", stickers=None):
+              clean=True, comments=None, layout="blur", stickers=None, name_tag=""):
     D = clip.dur
-    cs = int(H * (0.052 if vertical else 0.07))
+    cs = int(H * (0.040 if vertical else 0.06))
     ts = int(H * (0.040 if vertical else 0.06))
-    mv = int(H * (0.27 if vertical else 0.08))
+    mv = int(H * (0.13 if vertical else 0.07))   # lower third, small: the moment is the content
     if layout == "stack":  # keep text off the streamer's face: put it on the seam below the facecam
         title_mv, comment_mv = int(H * 0.37), int(H * 0.45)
     else:
@@ -1216,6 +1361,8 @@ def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, wo
         f"{max(8, ts // 4)},0,8,90,90,{comment_mv},1",
         f"Style: Sticker,{font},{int(ts * 1.5)},&H0000F0FF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,2,0,1,"
         f"{max(5, ts // 7)},4,5,40,40,0,1",
+        f"Style: Name,{font},{int(H * 0.024)},&H00FFFFFF,&H000000FF,&H00000000,&H78000000,-1,0,0,0,100,100,1,0,3,"
+        f"6,0,7,30,30,{int(H * 0.015)},1",
         f"Style: Outro,{font},{ts},&H00FFFFFF,&H000000FF,&H00000000,&H96000000,-1,0,0,0,100,100,1,0,1,"
         f"{max(3, ts // 12)},2,5,80,80,0,1",
         "", "[Events]",
@@ -1254,6 +1401,8 @@ def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, wo
     for cs_, ce_, ctext in (comments or []):
         lines.append(f"Dialogue: 3,{ass_time(cs_)},{ass_time(ce_)},Comment,,0,0,0,,"
                      f"{{\\fad(150,200)\\fscx90\\fscy90\\t(0,150,\\fscx100\\fscy100)}}{ass_clean(ctext)}")
+    if name_tag:
+        lines.append(f"Dialogue: 5,{ass_time(0)},{ass_time(D)},Name,,0,0,0,,@{ass_clean(name_tag)}")
     srnd = random.Random(int(clip.start * 10))
     for st_t, st_text in (stickers or []):
         x = int(W * srnd.uniform(0.28, 0.72))
@@ -1292,19 +1441,24 @@ def video_filter(args, info, W, H, D, P, dark=None, bar=True):
         else:
             g = f"{base},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}[v0]"
     elif args.layout == "stack":
+        # like top streamer Shorts: BIG facecam on top (~42% of the height, cropped to face / upper body),
+        # the whole stream frame below (so the streamer's own chat overlay stays visible), blurred fill around it
         x, y, w, h = parse_facecam(args.facecam, sw, sh)
-        cam_h = int(H * 0.36) // 2 * 2
+        cam_h = int(H * 0.42) // 2 * 2
         game_h = H - cam_h
+        trim = ",crop=iw:ih*0.9:0:0" if args.hide_game_subs else ""   # drop the game's own subtitle line
+        if args.game_fill:   # old style: zoom the game to fill the lower part (cuts the sides)
+            game = (f"[b]{trim[1:] + ',' if trim else ''}scale=-2:{game_h},crop={W}:{game_h}[game];")
+        else:
+            game = (f"[b]{trim[1:] + ',' if trim else ''}split[g1][g2];"
+                    f"[g1]scale={W // 4}:{game_h // 4}:force_original_aspect_ratio=increase,"
+                    f"crop={W // 4}:{game_h // 4},boxblur=10:2,scale={W}:{game_h},eq=brightness=-0.12[gbg];"
+                    f"[g2]scale={W}:{game_h}:force_original_aspect_ratio=decrease[gfg];"
+                    f"[gbg][gfg]overlay=(W-w)/2:0[game];")
         g = (f"{base},split[a][b];"
-             f"[a]crop={w}:{h}:{x}:{y},split[c1][c2];"
-             f"[c1]scale={W // 4}:{cam_h // 4}:force_original_aspect_ratio=increase,crop={W // 4}:{cam_h // 4},"
-             f"boxblur=8:2,scale={W}:{cam_h},eq=brightness=-0.1[cbg];"
-             f"[c2]scale={W}:{cam_h}:force_original_aspect_ratio=decrease:flags=lanczos,"
-             f"unsharp=5:5:0.8[cfg];"
-             f"[cbg][cfg]overlay=(W-w)/2:(H-h)/2[cam];"
-             + (f"[b]scale=-2:{int(game_h * 1.16) // 2 * 2},crop={W}:{game_h}:(iw-{W})/2:0[game];"
-                if args.hide_game_subs else f"[b]scale=-2:{game_h},crop={W}:{game_h}[game];")
-             + "[cam][game]vstack[v0]")
+             f"[a]crop={w}:{h}:{x}:{y},scale={W}:{cam_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+             f"crop={W}:{cam_h},unsharp=5:5:0.6[cam];"
+             + game + "[cam][game]vstack[v0]")
     else:  # blur
         g = (f"{base},split[a][b];"
              f"[a]scale={W // 4}:{H // 4}:force_original_aspect_ratio=increase,crop={W // 4}:{H // 4},"
@@ -1340,6 +1494,7 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
     cdir.mkdir(exist_ok=True)
 
     title = args.title if args.title else (make_title(clip, idx) if args.auto_title else "")
+    name_for_file = title or make_title(clip, idx)
     outro = args.outro or ""
     if args.censor and title:
         title = censor(title)
@@ -1417,7 +1572,8 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
             log(f"  meme fx: " + ", ".join(f"{m[2]} @{m[0]:.1f}s" for m in memes))
     (cdir / "subs.ass").write_text(
         build_ass(clip, W, H, font, title, outro, vertical, args.caption_color, clean=args.censor,
-                  comments=comments, layout=args.layout, stickers=[(m[0], m[2]) for m in memes]),
+                  comments=comments, layout=args.layout, stickers=[(m[0], m[2]) for m in memes],
+                  name_tag=SOURCE_INFO["who"] if args.compile else ""),
         encoding="utf-8")
 
     music = None
@@ -1513,7 +1669,7 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
     graph = video_filter(args, info, W, H, D, P, dark=tease_window, bar=args.progress_bar and not post) + ";" + ";".join(af)
     (cdir / "graph.txt").write_text(graph, encoding="utf-8")  # for debugging only
     # pass the graph inline: -filter_complex_script was removed in ffmpeg 8
-    safe = re.sub(r"[^\w]+", "_", title.strip('"').lower()).strip("_")[:40] or "clip"
+    safe = re.sub(r"[^\w]+", "_", name_for_file.strip('"').lower()).strip("_")[:40] or "clip"
     out = outdir / f"clip_{idx:02d}_{safe}.mp4"
     venc = ["-c:v", args.encoder]
     venc += ["-crf", str(args.crf), "-preset", args.preset] if args.encoder == "libx264" else ["-b:v", "8M"]
@@ -1651,6 +1807,194 @@ def concat(clips: list[Path], out: Path, workdir: Path) -> Path:
     return out
 
 
+COUNTRIES = ["China", "Japan", "Korea", "Brazil", "India", "Dubai", "Mexico", "Germany", "London", "Paris",
+             "France", "Spain", "Italy", "Australia", "Nigeria", "Ghana", "Africa", "Egypt", "Thailand", "Vietnam",
+             "Philippines", "Indonesia", "Argentina", "Colombia", "Portugal", "Norway", "Sweden", "Russia", "Canada"]
+
+
+def moment_line(k: int, m: dict, total_n: int, fmt: str) -> str:
+    """A short narrator line SPECIFIC to this moment (who, where, what happened), said before it plays."""
+    who = m.get("who") or "This streamer"
+    hits = " ".join(m.get("hits") or []).lower()
+    text = (m.get("text") or "").lower()
+    if "crashout" in hits or re.search(r"fuck|shit|bitch", text):
+        what = "completely crashes out"
+    elif re.search(r"\b(ha){2,}|lmao|lol|हाहा", text + " " + hits):
+        what = "can't stop laughing"
+    elif re.search(r"oh my god|no way|what the|wtf|मर गया|बाप रे", text):
+        what = "can't believe what just happened"
+    elif re.search(r"\b(run|help|bachao|bhago)\b", text):
+        what = "has to run for it"
+    elif re.search(r"\b(died|dead|crash|crashed|fell)\b", text):
+        what = "has the worst luck"
+    else:
+        what = "loses it"
+    where = f" in {m['place']}" if m.get("place") else ""
+    if fmt == "top5":
+        if k == 1:
+            return "And number one... nobody was ready for this."
+        return f"Number {k}. {who} {what}{where}."
+    return f"{who} {what}{where}."
+
+
+def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str = "best-of",
+                      font: str = "Arial Black", max_total: float = 90.0, keep_order: bool = False,
+                      narrator: bool = False, voice: str = "en-US-BrianNeural", custom_lines: str = "") -> Path | None:
+    """One vertical Short from the top-n moments (hard cuts).
+    fmt='top5': big #N..#1 countdown cards, best LAST. fmt='best-of': no numbers, best first.
+    narrator: intro card, a short line before each moment (stream audio ducked, never over the reaction),
+    and an outro card. Writes a posting kit with a hook title, hashtags and credits."""
+    pick = list(made)[:max(2, n)] if keep_order else sorted(made, key=lambda m: m["score"], reverse=True)[:max(2, n)]
+    chosen, total = [], 0.0
+    for m in pick:
+        if total + m["dur"] > max_total and len(chosen) >= 2:
+            break
+        chosen.append(m)
+        total += m["dur"]
+    if len(chosen) < 2:
+        return None
+    if fmt == "top5" and not keep_order:
+        chosen = chosen[::-1]            # countdown: weakest first, #1 last (with keep_order: your order = #N..#1)
+    for m in chosen:
+        m["place"] = next((c for c in COUNTRIES if c.lower() in (m.get("title") or "").lower()), "")
+    whos = list(dict.fromkeys(m["who"] for m in chosen if m["who"]))
+    games = list(dict.fromkeys(m["game"] for m in chosen if m["game"]))
+    place = next((m["place"] for m in chosen if m["place"]), "")
+    who1 = whos[0] if len(whos) == 1 else "Streamer"
+    if fmt == "top5":
+        title = f"Ranking {who1}'s Craziest Moments 😭 Which one is #1? 👇"
+        intro = (f"Top {len(chosen)} craziest {who1 if len(whos) == 1 else 'streamer'} moments"
+                 f"{' in ' + place if place else ''}. Number one is insane.")
+    else:
+        title = ("1 In A BILLION Streamer Moments 🥶" if len(whos) > 1 else
+                 f"1 In A BILLION {whos[0]} Moments 🥶" if whos else "1 In A BILLION Moments 🥶")
+        intro = "One in a billion streamer moments. Watch till the end."
+    outro = "Which one was the best? Comment below."
+    lines = [moment_line(len(chosen) - i if fmt == "top5" else i + 1, m, len(chosen), fmt)
+             for i, m in enumerate(chosen)]
+    if custom_lines.strip():   # your own narration: intro | line 1 | ... | outro (empty parts keep the default)
+        cl = [x.strip() for x in custom_lines.split("|")]
+        if cl and cl[0]:
+            intro = cl[0]
+        for i in range(len(lines)):
+            if len(cl) > i + 1 and cl[i + 1]:
+                lines[i] = cl[i + 1]
+        if len(cl) > len(lines) + 1 and cl[len(lines) + 1]:
+            outro = cl[len(lines) + 1]
+
+    info = probe(str(chosen[0]["file"]))
+    W, H = info.get("width", 1080), info.get("height", 1920)
+    enc = ["-c:v", "libx264", "-crf", "20", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-r", "30",
+           "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+    numsize, ts = int(H * 0.11), int(H * 0.045)
+
+    def ass_file(name, events):
+        txt = "\n".join([
+            "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {W}", f"PlayResY: {H}", "ScaledBorderAndShadow: yes",
+            "", "[V4+ Styles]",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, "
+            "Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+            "MarginL, MarginR, MarginV, Encoding",
+            f"Style: Num,{font},{numsize},&H0000D7FF,&H000000FF,&H00000000,&H96000000,-1,0,0,0,100,100,2,0,1,"
+            f"{max(6, numsize // 10)},4,5,40,40,0,1",
+            f"Style: Big,{font},{ts},&H00FFFFFF,&H000000FF,&H00000000,&H96000000,-1,0,0,0,100,100,2,0,1,"
+            f"{max(4, ts // 10)},3,5,70,70,0,1",
+            "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+            *events, ""])
+        (workdir / name).write_text(txt, encoding="utf-8")
+        return name
+
+    def say(text, name):
+        f = tts(text, workdir / name, voice, mood="hype") if narrator else None
+        return (f, probe(str(f))["duration"]) if f else (None, 0.0)
+
+    def card(src_clip: Path, at: float, text_big: str, line: str, name: str) -> Path:
+        """Freeze-frame card (blurred, darkened) with big text, narrator speaking over it."""
+        voice_f, vd = say(line, name + "_vo")
+        d = max(1.6, vd + 0.35)
+        frame = workdir / f"{name}.png"
+        run([FFMPEG, "-y", "-v", "error", "-ss", f"{at:.2f}", "-i", str(src_clip), "-frames:v", "1", str(frame)])
+        ass_file(f"{name}.ass", [f"Dialogue: 0,{ass_time(0)},{ass_time(d)},Big,,0,0,0,,"
+                                 f"{{\\fscx85\\fscy85\\t(0,200,\\fscx100\\fscy100)}}"
+                                 + "\\N".join(ass_clean(x) for x in text_big.split("\n"))])
+        out_c = workdir / f"{name}.mp4"
+        cmd = [FFMPEG, "-y", "-v", "error", "-loop", "1", "-t", f"{d:.2f}", "-i", str(frame.resolve())]
+        cmd += (["-i", str(Path(voice_f).resolve())] if voice_f else
+                ["-f", "lavfi", "-t", f"{d:.2f}", "-i", "anullsrc=r=48000:cl=stereo"])
+        cmd += ["-filter_complex", f"[0:v]scale={W}:{H},boxblur=14:2,eq=brightness=-0.25,ass={name}.ass,"
+                                   f"format=yuv420p[v];[1:a]aresample=48000,apad=whole_dur={d:.2f},"
+                                   f"volume=1.5[a]", "-map", "[v]", "-map", "[a]", "-t", f"{d:.2f}", *enc,
+                str(out_c.resolve())]
+        run(cmd, cwd=str(workdir))
+        return out_c
+
+    pieces = []
+    if narrator:
+        pieces.append(card(chosen[0]["file"], 0.5, (f"TOP {len(chosen)}" if fmt == "top5" else "1 IN A BILLION")
+                           + f"\n{who1.upper() if len(whos) == 1 else 'STREAMER'} MOMENTS", intro, "intro"))
+    for i, m in enumerate(chosen):
+        num = len(chosen) - i
+        ev = []
+        if fmt == "top5":
+            ev.append(f"Dialogue: 0,{ass_time(0.05)},{ass_time(1.6)},Num,,0,0,0,,"
+                      f"{{\\fscx160\\fscy160\\t(0,180,\\fscx100\\fscy100)\\fad(0,250)}}#{num}")
+        ass_file(f"seg{i}.ass", ev)
+        voice_f, vd = say(lines[i], f"seg{i}_vo")
+        seg = workdir / f"seg{i}.mp4"
+        cmd = [FFMPEG, "-y", "-v", "error", "-i", str(Path(m["file"]).resolve())]
+        if voice_f:
+            # narrator right at the start (the setup part), stream audio ducked under it, full volume for the moment
+            cmd += ["-i", str(Path(voice_f).resolve()), "-filter_complex",
+                    f"[0:v]ass=seg{i}.ass,format=yuv420p[v];"
+                    f"[1:a]aresample=48000,aformat=channel_layouts=stereo,adelay=120|120,volume=1.6,"
+                    f"apad=whole_dur={m['dur']:.2f},asplit=2[vo][key];"
+                    f"[0:a][key]sidechaincompress=threshold=0.02:ratio=10:attack=10:release=300[duck];"
+                    f"[duck][vo]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.9[a]",
+                    "-map", "[v]", "-map", "[a]"]
+        else:
+            cmd += ["-vf", f"ass=seg{i}.ass,format=yuv420p"]
+        cmd += [*enc, str(seg.resolve())]
+        run(cmd, cwd=str(workdir))
+        pieces.append(seg)
+    if narrator:
+        last = chosen[-1]["file"]
+        pieces.append(card(last, max(0.0, chosen[-1]["dur"] - 0.6), "WHICH ONE WAS #1?" if fmt == "top5"
+                           else "WHICH ONE WAS THE BEST?", outro, "outro"))
+    safe = re.sub(r"[^\w]+", "_", title.lower()).strip("_")[:50]
+    out = outdir / f"COMPILATION_{safe}.mp4"
+    # one clean re-encode so timestamps are continuous (stream-copy joins glitch on some phones)
+    cmd = [FFMPEG, "-y", "-v", "error"]
+    for pc in pieces:
+        cmd += ["-i", str(Path(pc).resolve())]
+    n_p = len(pieces)
+    norm = "".join(f"[{i}:v]scale={W}:{H},setsar=1,fps=30,format=yuv420p[v{i}];"
+                   f"[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}];"
+                   for i in range(n_p))
+    cmd += ["-filter_complex", norm + "".join(f"[v{i}][a{i}]" for i in range(n_p)) + f"concat=n={n_p}:v=1:a=1[v][a]",
+            "-map", "[v]", "-map", "[a]", *enc, "-movflags", "+faststart", str(out.resolve())]
+    run(cmd)
+    total = probe(str(out))["duration"]
+    tags = ["#shorts"] + ["#" + re.sub(r"\W", "", w).lower() for w in whos][:6] + \
+        ["#" + re.sub(r"\W", "", g).lower() for g in games][:2] + \
+        (["#" + place.lower()] if place else []) + ["#streamer", "#clips"]
+    body = [f"TITLE: {title}", "", "HASHTAGS:", " ".join(tags), ""]
+    if narrator:
+        body += ["NARRATION:", f"intro: {intro}"] + [f"#{len(chosen) - i if fmt == 'top5' else i + 1}: {l}"
+                                                    for i, l in enumerate(lines)] + [f"outro: {outro}", ""]
+    body += ["CREDITS:"] + [f"🎥 {m['who'] or 'source'}: {m.get('link') or ''}".rstrip(": ") for m in chosen]
+    out.with_suffix(".txt").write_text("\n".join(body) + "\n", encoding="utf-8-sig")
+    log(f"  compilation ({fmt}{', narrated' if narrator else ''}): {len(chosen)} moments, {total:.0f}s "
+        f"({', '.join(whos) or 'one source'})")
+    return out
+
+
+def hook_title(who: str, seed: float) -> str:
+    who = who or "Streamer"
+    options = [f"1 In A BILLION {who} Moment 🥶", f"{who} Can't Believe This Happened 😭",
+               f"{who} Was NOT Ready For This 💀", f"{who} Lost It 😭"]
+    return options[int(abs(seed) * 10) % len(options)]
+
+
 def write_post_kit(out: Path, title: str, c, offset: float, src: str, meta: dict | None):
     """clip_XX.txt next to each clip: title, caption, hashtags and a credit line - ready to paste."""
     meta = meta or {}
@@ -1678,7 +2022,7 @@ def write_post_kit(out: Path, title: str, c, offset: float, src: str, meta: dict
             tags.append(tag)
             break
     tags += ["#gaming", "#clips"]
-    body = [f"TITLE: {quote.upper() if quote else (who + ' moment' if who else 'Clip')}",
+    body = [f"TITLE: {hook_title(who, offset + c.peak)}",
             "", "CAPTION:", (f'"{quote}" 💀' if quote else "Watch till the end 👀"),
             "", "HASHTAGS:", " ".join(tags[:5])]
     if who:
@@ -1789,8 +2133,12 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
                 i += 1
             if end_t is None:
                 end_t = c.end
-            c.start = max(c.start, c.peak - 10.0)          # short build-up, get to the point
-            c.end = min(max(end_t, c.peak + 3.0), c.start + 35.0, dur)
+            if args.compile:   # compilation segment: ~3-5 s setup, the moment, a few s of reaction, cut
+                c.start = max(c.start, c.peak - 5.0)
+                c.end = min(max(end_t, c.peak + 3.0), c.peak + 8.0, c.start + args.max_len, dur)
+            else:
+                c.start = max(c.start, c.peak - 10.0)          # short build-up, get to the point
+                c.end = min(max(end_t, c.peak + 3.0), c.start + 35.0, dur)
             for a, b, _ in c.words:                         # don't cut a word in half
                 if a < c.end < b:
                     c.end = min(b + 0.15, dur)
@@ -1817,21 +2165,26 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
         final.sort(key=lambda c: c.start)
 
     if args.find_only:
-        res = []
+        who = SOURCE_INFO["who"] or "video"
+        tag = re.sub(r"[^\w]+", "_", who.lower()).strip("_")[:20] or "video"
         for c in final:
             abs_t = offset + c.start
             hms = fmt_time(abs_t).split(".")[0]
-            name = f"moment_{hms.replace(':', '-')}"
-            sheet = outdir / f"{name}.jpg"
+            sheet = outdir / f"moment_{tag}_{hms.replace(':', '-')}.jpg"
             run([FFMPEG, "-y", "-v", "error", "-ss", f"{c.start:.2f}", "-t", f"{max(1.0, c.end - c.start):.2f}",
                  "-i", src, "-vf", f"fps=10/{max(1.0, c.end - c.start):.2f},scale=256:-2,tile=5x2",
                  "-frames:v", "1", "-q:v", "3", str(sheet)])
             quote = next((x for _, _, x in c.segments if 2 <= len(x.split()) <= 12), "")
             with open(outdir / "moments.txt", "a", encoding="utf-8-sig") as fh:
-                fh.write(f"{hms}   ({c.dur:.0f}s)   score {c.score:.2f}   "
-                         f"{', '.join(c.hype_hits) or '-'}   {quote[:70]}\n")
-            log(f"  moment {hms}: {sheet.name}")
-        return res
+                fh.write(f"{src_in} | {hms}     # {who}, score {c.score:.2f}, "
+                         f"{', '.join(c.hype_hits) or '-'} {quote[:60]}\n")
+            pj = outdir / "picks.json"
+            picks = json.loads(pj.read_text(encoding="utf-8")) if pj.exists() else []
+            picks.append({"link": src_in, "time": hms, "who": who, "score": round(c.score, 3),
+                          "sheet": sheet.name, "quote": quote[:80]})
+            pj.write_text(json.dumps(picks, indent=1, ensure_ascii=False), encoding="utf-8")
+            log(f"  moment {who} {hms}: {sheet.name}")
+        return []
     clip_args = args
     if args.layout == "auto" or (args.layout == "stack" and not args.facecam):
         import copy
@@ -1860,7 +2213,7 @@ def main(argv=None):
                "  python clipforge.py vod.mp4 -n 8 --length 45 --music ./music --outro 'Follow for more!'\n"
                "  python clipforge.py vod.mp4 --layout stack --facecam 0.75:0:0.25:0.3\n"
                "  python clipforge.py vod.mp4 --layout landscape --voiceover off")
-    ap.add_argument("input", help="video file or URL (URL needs yt-dlp)")
+    ap.add_argument("input", nargs="?", default="", help="video file or URL (URL needs yt-dlp)")
     ap.add_argument("-o", "--out", default="clips_out", help="output folder (default: clips_out)")
     ap.add_argument("-n", "--num", type=int, default=5, help="number of clips (default 5)")
     ap.add_argument("--length", type=float, default=30, help="target clip length seconds (default 30)")
@@ -1881,7 +2234,7 @@ def main(argv=None):
     ap.add_argument("--caption-color", default="yellow", choices=["yellow", "green", "red", "cyan", "pink"])
     ap.add_argument("--font", default=None, help="caption font family (auto-detected)")
     ap.add_argument("--title", default=None, help="fixed hook title for every clip")
-    ap.add_argument("--no-title", dest="auto_title", action="store_false", help="no hook title")
+    ap.add_argument("--no-title", dest="auto_title", action="store_false", help=argparse.SUPPRESS)
     ap.add_argument("--voiceover", default="off",
                     help="'auto' = AI hook line, 'off', or your own text to speak at the start")
     ap.add_argument("--voice", default="en-US-GuyNeural",
@@ -1892,6 +2245,28 @@ def main(argv=None):
     ap.add_argument("--sfx-volume", type=float, default=0.55)
     ap.add_argument("--no-motion-check", dest="motion_check", action="store_false",
                     help="don't rank down moments where the picture is mostly still (maps, menus, pause screens)")
+    ap.add_argument("--flash", dest="flash", action="store_true",
+                    help="open with a 1 s flash-forward of the moment + REWIND (off by default: frame 1 is the action)")
+    ap.add_argument("--title-box", dest="auto_title", action="store_true",
+                    help="show a title box at the start (off by default; the posting kit always has a hook title)")
+    ap.add_argument("--compile", type=int, default=0, metavar="N",
+                    help="also join the top N moments (from one or several links) into one Short (max ~90 s)")
+    ap.add_argument("--chunk-min", type=float, default=90,
+                    help="Smart scan chunk size in minutes (audio of one chunk on disk at a time; resumable)")
+    ap.add_argument("--per-stream", type=int, default=0, metavar="N",
+                    help="with several links: moments to find per link (default: spread --compile/-n over the links)")
+    ap.add_argument("--narrator", action="store_true",
+                    help="compilation voiceover: intro, a short line before each moment (never over the reaction), outro")
+    ap.add_argument("--narrator-voice", default="en-US-BrianNeural",
+                    help="narrator voice (energetic, not deep): en-US-BrianNeural, en-US-AndrewNeural, ...")
+    ap.add_argument("--narration", default=None,
+                    help="your own narrator lines: 'intro | line for 1st moment | ... | outro' (empty = automatic)")
+    ap.add_argument("--voice-sample", action="store_true",
+                    help="just save voice_sample.mp3 of the narrator voice in the output folder and exit")
+    ap.add_argument("--keep-order", action="store_true",
+                    help="compilation: use the moments in the order given (e.g. your picks) instead of by score")
+    ap.add_argument("--format", choices=["best-of", "top5"], default="best-of",
+                    help="compilation style: best-of (no numbers, best first) or top5 (#N..#1 countdown, best last)")
     ap.add_argument("--no-flash", dest="flash", action="store_false",
                     help="turn off the flash-forward hook (1s of the big moment + rewind at the start)")
     ap.add_argument("--replay", dest="replay", action="store_true",
@@ -1906,6 +2281,9 @@ def main(argv=None):
     ap.add_argument("--music", default=None,
                     help="background music: hype | chill | suspense | auto (built-in, copyright-free beats) "
                          "OR a music file / folder of your own (random track per clip)")
+    ap.add_argument("--game-fill", action="store_true",
+                    help="stack: zoom the game to fill the lower part (cuts the sides) instead of showing the whole "
+                         "stream frame incl. chat")
     ap.add_argument("--keep-game-subs", dest="hide_game_subs", action="store_false",
                     help="crop/stack: keep the bottom of the game picture (by default it is trimmed so the game's "
                          "own subtitles don't show twice next to ours)")
@@ -1945,7 +2323,10 @@ def main(argv=None):
     ap.add_argument("--end", default=None, help="only use the video up to this time, e.g. 2:30:00")
     ap.add_argument("--quality", choices=["360", "480", "720", "1080", "best"], default="720",
                     help="download quality for URLs (default 720 - smaller and faster)")
+    ap.set_defaults(flash=False, auto_title=False)
     args = ap.parse_args(argv)
+    if args.compile:   # compilation segments are short: ~8-15 s each
+        args.length, args.max_len, args.min_len = 12.0, 15.0, 8.0
 
     for exe in (FFMPEG, FFPROBE):
         if not shutil.which(exe):
@@ -1954,18 +2335,24 @@ def main(argv=None):
 
     outdir = Path(args.out).resolve()
     outdir.mkdir(parents=True, exist_ok=True)
+    if args.voice_sample:
+        f = tts("Top 5 craziest streamer moments. Number one is insane. Number 5... watch this.",
+                outdir / "voice_sample", args.narrator_voice, mood="hype")
+        if f:
+            dst = outdir / ("voice_sample" + Path(f).suffix)
+            shutil.move(str(f), dst)
+            log(f"Voice sample saved: {dst}")
+        else:
+            log("Could not make a voice sample (no TTS engine / no internet for the natural voices)")
+        return
     if args.find_only:
-        (outdir / "moments.txt").unlink(missing_ok=True)   # fresh list each run (our own generated file)
+        (outdir / "moments.txt").unlink(missing_ok=True)   # fresh list each run (our own generated files)
+        (outdir / "picks.json").unlink(missing_ok=True)
     temp_base = outdir / ".clipforge_temp"
     temp_base.mkdir(exist_ok=True)
     clean_leftovers(temp_base)
     workdir = Path(tempfile.mkdtemp(prefix="clipforge_", dir=temp_base))
     try:
-        src_in, url_t = split_url_time(args.input)
-        moments = parse_moments(args.moments)
-        if not moments and url_t is not None and args.start is None and args.end is None:
-            moments = [url_t]
-            log(f"Timestamp found in link: {fmt_time(url_t)}")
         tr = None
         if args.find_only:
             # finding is about speed: no transcription (that's what made it take ~15 min per moment on a laptop CPU)
@@ -1983,74 +2370,116 @@ def main(argv=None):
                 log(f"Whisper failed to load ({e}) -> no captions")
         font = pick_font(args.font)
 
-        is_url = bool(re.match(r"^https?://", src_in))
-        if is_url:
-            try:
-                _m = fetch_meta(src_in)
-                SOURCE_INFO["who"] = (_m.get("uploader") or _m.get("channel") or "")[:24]
-                SOURCE_INFO["game"] = detect_game(_m.get("title") or "")
-            except Exception:
-                pass
-        if moments:
-            log(f"Moment mode: {len(moments)} timestamp(s) -> 1 clip each, downloading only "
-                f"{args.before:.0f}s before / {args.after:.0f}s after each one")
-            jobs = [(max(0.0, m - args.before), m + args.after, 1, m, 8.0, 3.0, 20.0) for m in moments]
-        elif is_url and args.heatmap and (hm := viewer_moments(
-                fetch_meta(src_in), comment_mentions(src_in, fetch_meta(src_in)) if args.comments else [],
-                args.num, args.length, parse_time(args.start), parse_time(args.end))):
-            total = float(fetch_meta(src_in).get("duration") or 0)
-            w = max(total / 100.0, 10.0)   # YouTube splits the graph into ~100 parts
-            # the highlight can be anywhere inside a graph segment (~3 min on a 5 h stream):
-            # take the whole segment + margin and let hype x gameplay pick the best part inside it
-            b = a = min(120.0, max(args.length * 0.8 + 8, w / 2 + 12))
-            log("Viewers' best moments (Most replayed + comment timestamps): " +
-                ", ".join(f"{fmt_time(t).split('.')[0]} ({v:.0%})" for t, v in hm))
-            log(f"Downloading only ~{b + a:.0f}s of video around each of {len(hm)} moments")
-            pull = 0.5 if is_edited_upload(fetch_meta(src_in)) else 1.0
-            jobs = [(max(0.0, t - b), t + a, 1, t, 0.0, pull, max(20.0, w / 2)) for t, _ in hm]
-        elif is_url and pick_mode(args, src_in) == "smart":
-            found = smart_scan(args, tr, src_in, workdir, parse_time(args.start), parse_time(args.end))
-            if not found:
-                sys.exit("Smart scan found no moments.")
-            # we know exactly where each peak is -> grab just enough video around it
-            b, a = args.length * 0.8 + 8, args.length * 0.5 + 8
-            log(f"Smart scan: downloading only ~{b + a:.0f}s of video around each of {len(found)} moments")
-            jobs = [(max(0.0, m - b), m + a, 1, m, 0.0, 3.0, 20.0) for m in found]
-        else:
-            jobs = [(parse_time(args.start), parse_time(args.end), args.num, None, 8.0, 3.0, 20.0)]
+        # several links (e.g. different streamers for a compilation) can be given, separated by spaces/commas
+        sources = parse_sources(args.input)   # [(link_or_file, [timestamps])]
+        want = args.compile or args.num
+        per_src = args.per_stream or max(1, -(-want // len(sources)))
+        if len(sources) > 1:
+            log(f"{len(sources)} links -> up to {per_src} moment(s) from each")
 
-        outputs, durs, report = [], [], []
-        for ji, (js, je, n, center, shift, bias_w, bias_sig) in enumerate(jobs, 1):
-            if center is not None:
-                log(f"=== Moment {ji}/{len(jobs)} at {fmt_time(center)} ===")
-            jdir = Path(tempfile.mkdtemp(prefix="job_", dir=workdir))
-            try:
-                for out, title, c, offset, rank in process_job(args, tr, font, src_in, jdir, outdir,
-                                                               js, je, n, center, len(outputs) + 1,
-                                                               shift=shift, bias_w=bias_w,
-                                                               bias_sig=bias_sig):
-                    outputs.append(out)
-                    durs.append(probe(str(out))["duration"])
-                    try:
-                        write_post_kit(out, title, c, offset, src_in,
-                                       fetch_meta(src_in) if is_url else None)
-                        make_review_sheet(out)
-                    except Exception as e:
-                        log(f"  (posting kit / review sheet skipped: {type(e).__name__})")
-                    report.append({"file": out.name, "thumbnail": out.with_suffix(".jpg").name,
-                                   "title": title, "rank": rank, "moment": fmt_time(center) if center else None,
-                                   "start": round(c.start + offset, 2), "end": round(c.end + offset, 2),
-                                   "start_hms": fmt_time(c.start + offset), "peak_hms": fmt_time(c.peak + offset),
-                                   "score": round(c.score, 3), "hype_words": c.hype_hits, "transcript": c.text})
-            finally:
-                remove_dir(jdir)  # free the space right away
+        outputs, durs, report, made = [], [], [], []
+        for si, (src_raw, line_moments) in enumerate(sources, 1):
+            if len(sources) > 1:
+                log(f"##### Link {si}/{len(sources)}: {src_raw}")
+            sargs = args
+            if len(sources) > 1:
+                import copy
+                sargs = copy.copy(args)
+                sargs.num = per_src
+            src_in, url_t = split_url_time(src_raw)
+            moments = line_moments or (parse_moments(args.moments) if len(sources) == 1 else [])
+            if not moments and url_t is not None and args.start is None and args.end is None:
+                moments = [url_t]
+                log(f"Timestamp found in link: {fmt_time(url_t)}")
+            is_url = bool(re.match(r"^https?://", src_in))
+            SOURCE_INFO["who"], SOURCE_INFO["game"] = "", ""
+            if is_url:
+                try:
+                    _m = fetch_meta(src_in)
+                    SOURCE_INFO["who"] = (_m.get("uploader") or _m.get("channel") or "")[:24]
+                    SOURCE_INFO["game"] = detect_game(_m.get("title") or "")
+                except Exception:
+                    pass
+            if moments:
+                log(f"Moment mode: {len(moments)} timestamp(s) -> 1 clip each, downloading only "
+                    f"{args.before:.0f}s before / {args.after:.0f}s after each one")
+                jobs = [(max(0.0, m - args.before), m + args.after, 1, m, 8.0, 3.0, 20.0) for m in moments]
+            elif is_url and args.heatmap and float(fetch_meta(src_in).get("duration") or 0) < 6 * 3600 and \
+                    (hm := viewer_moments(
+                    fetch_meta(src_in), comment_mentions(src_in, fetch_meta(src_in)) if args.comments else [],
+                    sargs.num, args.length, parse_time(args.start), parse_time(args.end))):
+                total = float(fetch_meta(src_in).get("duration") or 0)
+                w = max(total / 100.0, 10.0)   # YouTube splits the graph into ~100 parts
+                # the highlight can be anywhere inside a graph segment (~3 min on a 5 h stream):
+                # take the whole segment + margin and let hype x gameplay pick the best part inside it
+                b = a = min(120.0, max(args.length * 0.8 + 8, w / 2 + 12))
+                log("Viewers' best moments (Most replayed + comment timestamps): " +
+                    ", ".join(f"{fmt_time(t).split('.')[0]} ({v:.0%})" for t, v in hm))
+                log(f"Downloading only ~{b + a:.0f}s of video around each of {len(hm)} moments")
+                pull = 0.5 if is_edited_upload(fetch_meta(src_in)) else 1.0
+                jobs = [(max(0.0, t - b), t + a, 1, t, 0.0, pull, max(20.0, w / 2)) for t, _ in hm]
+            elif is_url and (float(fetch_meta(src_in).get("duration") or 0) >= 6 * 3600
+                             or pick_mode(args, src_in) == "smart"):
+                found = smart_scan(sargs, tr, src_in, workdir, parse_time(args.start), parse_time(args.end),
+                                   windows=marathon_windows(fetch_meta(src_in), args, src_in),
+                                   cache_root=outdir)
+                if not found:
+                    log("Smart scan found no moments in this link")
+                    continue
+                # we know exactly where each peak is -> grab just enough video around it
+                b, a = args.length * 0.8 + 8, args.length * 0.5 + 8
+                log(f"Smart scan: downloading only ~{b + a:.0f}s of video around each of {len(found)} moments")
+                jobs = [(max(0.0, m - b), m + a, 1, m, 0.0, 3.0, 20.0) for m in found]
+            else:
+                jobs = [(parse_time(args.start), parse_time(args.end), sargs.num, None, 8.0, 3.0, 20.0)]
+
+            for ji, (js, je, n, center, shift, bias_w, bias_sig) in enumerate(jobs, 1):
+                if center is not None:
+                    log(f"=== Moment {ji}/{len(jobs)} at {fmt_time(center)} ===")
+                jdir = Path(tempfile.mkdtemp(prefix="job_", dir=workdir))
+                try:
+                    for out, title, c, offset, rank in process_job(sargs, tr, font, src_in, jdir, outdir,
+                                                                   js, je, n, center, len(outputs) + 1,
+                                                                   shift=shift, bias_w=bias_w,
+                                                                   bias_sig=bias_sig):
+                        outputs.append(out)
+                        d_out = probe(str(out))["duration"]
+                        durs.append(d_out)
+                        tt = int(offset + c.start)
+                        link = (f"{src_in}?t={tt // 3600}h{tt % 3600 // 60}m{tt % 60}s" if "twitch.tv" in src_in
+                                else f"{src_in}{'&' if '?' in src_in else '?'}t={tt}s") if is_url else src_in
+                        made.append({"file": out, "score": c.score, "who": SOURCE_INFO["who"], "dur": d_out,
+                                     "game": SOURCE_INFO["game"], "link": link,
+                                     "hits": list(c.hype_hits), "text": c.text,
+                                     "title": (fetch_meta(src_in).get("title") if is_url else "") or ""})
+                        try:
+                            write_post_kit(out, title, c, offset, src_in,
+                                           fetch_meta(src_in) if is_url else None)
+                            make_review_sheet(out)
+                        except Exception as e:
+                            log(f"  (posting kit / review sheet skipped: {type(e).__name__})")
+                        report.append({"file": out.name, "thumbnail": out.with_suffix(".jpg").name,
+                                       "title": title, "rank": rank, "source": src_in,
+                                       "moment": fmt_time(center) if center else None,
+                                       "start": round(c.start + offset, 2), "end": round(c.end + offset, 2),
+                                       "start_hms": fmt_time(c.start + offset),
+                                       "peak_hms": fmt_time(c.peak + offset),
+                                       "score": round(c.score, 3), "hype_words": c.hype_hits, "transcript": c.text})
+                finally:
+                    remove_dir(jdir)  # free the space right away
+        if args.compile and len(made) >= 2:
+            comp = build_compilation(made, args.compile, outdir, workdir, fmt=args.format, font=font,
+                                     keep_order=args.keep_order, narrator=args.narrator,
+                                     voice=args.narrator_voice, custom_lines=args.narration or "")
+            if comp:
+                log(f"Compilation: {comp}")
         if args.reel and len(outputs) > 1:
             plats = list(PLATFORMS) if args.platform == "all" else [args.platform]
             for f in build_finals(outputs, durs, plats, outdir, workdir):
                 log(f"Final video: {f}")
         if args.find_only:
             log(f"Done! Moments saved as preview grids in {outdir.resolve()} (see moments.txt). "
-                f"Put the timestamps you like into Timestamps to make those clips.")
+                f"Pick the ones you like (copy their lines into the links box) to make the clips / Short.")
             return
         (outdir / "clips.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
         log(f"Done! {len(outputs)} clip(s) in {outdir.resolve()}")

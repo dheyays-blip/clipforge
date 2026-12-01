@@ -63,6 +63,16 @@ def test_hindi_hype():
     assert c.crashout_count(w("अरे बाप मर गया बचाओ नहीं".split()), 11) >= 4
 
 
+def test_sources_and_narration():
+    src = c.parse_sources("https://www.twitch.tv/videos/123 | 3:00:35, 1:22:10\nhttps://youtu.be/abc\n"
+                          "C:\\Users\\Hp\\My Videos\\a.mp4")
+    assert src[0] == ("https://www.twitch.tv/videos/123", [4930.0, 10835.0])
+    assert src[1] == ("https://youtu.be/abc", []) and src[2][0].endswith("a.mp4")
+    m = {"who": "IShowSpeed", "place": "Japan", "hits": ["crashout x5"], "text": "what the fuck no"}
+    assert c.moment_line(3, m, 5, "top5") == "Number 3. IShowSpeed completely crashes out in Japan."
+    assert c.moment_line(1, m, 5, "top5").startswith("And number one")
+
+
 def test_censor():
     assert c.censor("WHAT THE FUCK") == "WHAT THE F**K"
     assert c.censor("assassin class") == "assassin class"

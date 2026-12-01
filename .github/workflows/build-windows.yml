@@ -95,6 +95,17 @@ jobs:
           if (!(Test-Path ci_find/moments.txt)) { throw "moments.txt missing" }
           if (@(Get-ChildItem ci_find -Filter "moment_*.jpg").Count -lt 2) { throw "moment previews missing" }
           if (@(Get-ChildItem ci_find -Filter "clip_*.mp4").Count -ne 0) { throw "find-only should not render clips" }
+          # compilation: two sources (one per line), Top 5 countdown with narrator (natural voice online)
+          $two = "ci_test.mp4`nstill_vs_motion.mp4"
+          python clipforge.py $two --per-stream 2 --compile 3 --format top5 --narrator --no-captions --preset ultrafast -o ci_comp
+          if ($LASTEXITCODE -ne 0) { throw "compilation failed" }
+          $comp = @(Get-ChildItem ci_comp -Filter "COMPILATION_*.mp4")
+          if ($comp.Count -ne 1) { throw "compilation video missing" }
+          ./ffprobe.exe -v error -show_entries format=duration:stream=width,height -of csv=p=0 $comp[0].FullName
+          if (!(Test-Path ($comp[0].FullName -replace '\.mp4$', '.txt'))) { throw "compilation posting kit missing" }
+          # narrator voice sample
+          python clipforge.py --voice-sample -o ci_voice
+          if (@(Get-ChildItem ci_voice -Filter "voice_sample.*").Count -ne 1) { throw "voice sample missing" }
           $c1 = @(Get-ChildItem ci_out1 -Filter "clip_*.mp4").Count
           $c2 = @(Get-ChildItem ci_out2 -Filter "clip_*.mp4").Count
           $f2 = @(Get-ChildItem ci_out2 -Filter "FINAL_*.mp4").Count

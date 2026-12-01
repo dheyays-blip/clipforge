@@ -28,6 +28,8 @@ class App(tk.Tk):
         sh = self.winfo_screenheight()
         self.geometry(f"880x{min(980, sh - 120)}+40+10")
         self.q = queue.Queue()
+        self.keep_order_next = False
+        self.last_find = False
         self.after(100, self.poll)
         # bottom bar (always visible): Make clips button + progress log
         bottom = ttk.Frame(self, padding=(12, 4, 12, 12))
@@ -87,7 +89,15 @@ class App(tk.Tk):
                   "video only around the best moments. With timestamps, only those moments are downloaded.",
                   wraplength=560).grid(row=row, column=1, columnspan=2, sticky="w")
         row += 1
-        add("Stream link or video file", "input", browse="file")
+        ttk.Label(f, text="Streams / videos\n(one per line)").grid(row=row, column=0, sticky="nw", pady=3)
+        self.links = tk.Text(f, height=4, wrap="none")
+        self.links.grid(row=row, column=1, sticky="ew")
+        ttk.Button(f, text="Add file", command=self.add_file).grid(row=row, column=2, padx=4, sticky="n")
+        row += 1
+        ttk.Label(f, foreground="#666", text="YouTube / Twitch / Kick links or video files, one per line. Optional "
+                  "timestamps per line: https://www.twitch.tv/videos/123 | 3:00:35, 1:22:10",
+                  wraplength=560).grid(row=row, column=1, columnspan=2, sticky="w")
+        row += 1
         add("Timestamps (e.g. 3:00:35, 1:22:10)", "moments", "")
         ttk.Label(f, foreground="#666", text="Tip: a Twitch link with ?t=3h0m35s works alone. One clip per "
                   "timestamp, only ~2 min downloaded each. Leave empty to scan the whole video / range below.",
@@ -95,7 +105,11 @@ class App(tk.Tk):
         row += 1
         add("…or scan from (optional)", "start", "")
         add("…to (optional)", "end", "")
-        add("How many clips (if no timestamps)", "num", "5")
+        add("What to make", "make", "Separate clips", widget="combo",
+            values=["Separate clips", "Compilation - Best-of (1 in a billion style)",
+                    "Compilation - Top 5 countdown (#5 to #1)"])
+        add("How many clips / moments in the Short", "num", "5")
+        add("Moments per stream (several links)", "per_stream", "3")
         self.find_only = tk.BooleanVar(value=False)
         ttk.Checkbutton(f, text="Only FIND moments first (fast): saves a preview picture per moment + moments.txt. "
                         "Then put the timestamps you like in 'Timestamps' and run again to make just those clips",
@@ -137,8 +151,25 @@ class App(tk.Tk):
         self.captions = tk.BooleanVar(value=True)
         ttk.Checkbutton(f, text="Captions (Whisper)", variable=self.captions).grid(row=row, column=1, sticky="w")
         row += 1
-        header("4. Viral edits")
-        self.flash = tk.BooleanVar(value=True)
+        header("4. Compilation narrator")
+        self.narrator = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f, text="Narrator voiceover for compilations: intro, a short line before each moment "
+                        "(never over the reaction), outro", variable=self.narrator).grid(row=row, column=1, sticky="w")
+        row += 1
+        add("Narrator voice", "narrator_voice", "en-US-BrianNeural", widget="combo",
+            values=["en-US-BrianNeural", "en-US-AndrewNeural", "en-US-EricNeural", "en-US-RogerNeural",
+                    "en-GB-RyanNeural", "en-IN-PrabhatNeural", "hi-IN-MadhurNeural", "en-US-ChristopherNeural"])
+        add("Your narrator lines (optional)", "narration", "")
+        ttk.Label(f, foreground="#666", text="Format: intro | line for 1st moment | 2nd | ... | outro. "
+                  "Leave a part empty to keep the automatic line.", wraplength=560).grid(
+            row=row, column=1, columnspan=2, sticky="w")
+        row += 1
+        ttk.Button(f, text="Save voice sample (listen before using)", command=self.voice_sample).grid(
+            row=row, column=1, sticky="w", pady=3)
+        row += 1
+
+        header("5. Viral edits")
+        self.flash = tk.BooleanVar(value=False)
         ttk.Checkbutton(f, text="Flash-forward hook: start with 1s of the big moment, then << REWIND",
                         variable=self.flash).grid(row=row, column=1, sticky="w")
         row += 1
@@ -165,7 +196,7 @@ class App(tk.Tk):
         row += 1
         self.load_settings()
 
-    SETTINGS = Path.home() / ".clipforge_settings_v4.json"
+    SETTINGS = Path.home() / ".clipforge_settings_v5.json"
 
     def load_settings(self):
         try:
@@ -174,7 +205,8 @@ class App(tk.Tk):
                 data = json.loads(self.SETTINGS.read_text(encoding="utf-8"))
             else:   # carry over older settings (output folder etc.) but use the new cleaner defaults
                 data = {}
-                for oldname in (".clipforge_settings_v3.json", ".clipforge_settings_v2.json"):
+                for oldname in (".clipforge_settings_v4.json", ".clipforge_settings_v3.json",
+                                ".clipforge_settings_v2.json"):
                     old = self.SETTINGS.with_name(oldname)
                     if old.exists():
                         data = json.loads(old.read_text(encoding="utf-8"))
@@ -201,6 +233,7 @@ class App(tk.Tk):
 
     def start(self):
         v = {k: x.get().strip() for k, x in self.vars.items()}
+        v["input"] = self.links.get("1.0", "end").strip()
         if not v["input"]:
             messagebox.showerror("ClipForge", "Paste a stream link or pick a video first")
             return
@@ -229,14 +262,27 @@ class App(tk.Tk):
             cmd += ["--music", v["music"]]
         if not self.censor.get():
             cmd += ["--no-censor"]
-        if not self.flash.get():
-            cmd += ["--no-flash"]
+        if self.flash.get():
+            cmd += ["--flash"]
         if self.replay.get():
             cmd += ["--replay"]
         if self.memes.get():
             cmd += ["--memes"]
         if self.find_only.get():
             cmd += ["--find-only"]
+        make = v.get("make", "")
+        if make.startswith("Compilation"):
+            cmd += ["--compile", v["num"] or "5", "--format", "top5" if "Top 5" in make else "best-of"]
+            if self.narrator.get():
+                cmd += ["--narrator", "--narrator-voice", v["narrator_voice"]]
+                if v["narration"]:
+                    cmd += ["--narration", v["narration"]]
+        if v.get("per_stream", "").isdigit() and len(v["input"].splitlines()) > 1:
+            cmd += ["--per-stream", v["per_stream"]]
+        if self.keep_order_next:
+            cmd += ["--keep-order"]
+            self.keep_order_next = False
+        self.last_find = self.find_only.get()
         if not self.bleep.get():
             cmd += ["--no-bleep"]
         if not self.motion.get():
@@ -246,6 +292,70 @@ class App(tk.Tk):
         self.btn.config(state="disabled")
         self.log.delete("1.0", "end")
         threading.Thread(target=self.worker, args=(cmd, v["out"]), daemon=True).start()
+
+    def add_file(self):
+        p = filedialog.askopenfilename()
+        if p:
+            cur = self.links.get("1.0", "end").strip()
+            self.links.insert("end", ("\n" if cur else "") + p)
+
+    def voice_sample(self):
+        out = self.vars["out"].get().strip()
+        self.btn.config(state="disabled")
+        self.log.delete("1.0", "end")
+        self.last_find = False
+        argv = ["--voice-sample", "-o", out, "--narrator-voice", self.vars["narrator_voice"].get()]
+        threading.Thread(target=self.worker, args=(argv, out), daemon=True).start()
+
+    def open_picker(self, out):
+        """After 'find': tick the moments to keep, set their order, then make the clips / Short from them."""
+        import json
+        import os
+        pj = Path(out) / "picks.json"
+        if not pj.exists():
+            return
+        picks = sorted(json.loads(pj.read_text(encoding="utf-8")), key=lambda p: -p.get("score", 0))
+        win = tk.Toplevel(self)
+        win.title("Pick your moments")
+        win.geometry("820x520+60+40")
+        win.transient(self)
+        win.lift()
+        win.focus_force()
+        ttk.Label(win, text="Tick the moments to keep. 'Order' = position in the Short (1 = first; for Top 5, "
+                  "first = #5 ... last = #1). 'View' opens the preview picture.", wraplength=780).pack(
+            anchor="w", padx=10, pady=6)
+        box = ttk.Frame(win)
+        box.pack(fill="both", expand=True, padx=10)
+        rows = []
+        for i, p in enumerate(picks):
+            keep = tk.BooleanVar(value=i < 5)
+            order = tk.StringVar(value=str(i + 1) if i < 5 else "")
+            ttk.Checkbutton(box, variable=keep).grid(row=i, column=0)
+            ttk.Entry(box, textvariable=order, width=4).grid(row=i, column=1, padx=4)
+            ttk.Label(box, text=f"{p['who']}  {p['time']}   score {p['score']:.2f}   {p.get('quote', '')[:60]}").grid(
+                row=i, column=2, sticky="w")
+            ttk.Button(box, text="View", command=lambda f=p["sheet"]: os.startfile(str(Path(out) / f))
+                       if hasattr(os, "startfile") else None).grid(row=i, column=3, padx=4)
+            rows.append((keep, order, p))
+
+        def make():
+            chosen = [(int(o.get()) if o.get().strip().isdigit() else 999, i, p)
+                      for i, (k, o, p) in enumerate(rows) if k.get()]
+            if not chosen:
+                messagebox.showerror("ClipForge", "Tick at least one moment", parent=win)
+                return
+            chosen.sort()
+            self.links.delete("1.0", "end")
+            self.links.insert("1.0", "\n".join(f"{p['link']} | {p['time']}" for _, _, p in chosen))
+            self.vars["moments"].set("")
+            self.find_only.set(False)
+            self.keep_order_next = True
+            if len(chosen) > 1 and not self.vars["make"].get().startswith("Compilation"):
+                pass   # separate clips of the picked moments
+            self.vars["num"].set(str(len(chosen)))
+            win.destroy()
+            self.start()
+        ttk.Button(win, text="Make clips / Short from the ticked moments", command=make).pack(fill="x", padx=10, pady=8)
 
     def worker(self, argv, out):
         code = 0
@@ -278,8 +388,11 @@ class App(tk.Tk):
 
     def done(self, code, out):
         self.btn.config(state="normal")
+        if code == 0 and getattr(self, "last_find", False):
+            self.open_picker(out)
+            return
         if code == 0:
-            if messagebox.askyesno("ClipForge", f"Done! Clips saved in:\n{out}\n\nOpen the folder?"):
+            if messagebox.askyesno("ClipForge", f"Done! Saved in:\n{out}\n\nOpen the folder?"):
                 try:
                     import os
                     os.startfile(out)  # Windows

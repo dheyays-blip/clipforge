@@ -42,6 +42,17 @@ python clipforge.py "https://www.twitch.tv/videos/2939504732?t=3h0m35s"
 python clipforge.py "https://www.twitch.tv/videos/2939504732" -m "3:00:35, 1:22:10"
 ```
 
+## Compilations (Top 5 / 1 in a billion)
+Put several streams/videos in the box, one per line (optionally with timestamps: `link | 3:00:35, 1:22:10`),
+choose **What to make** = Best-of or Top 5 countdown, tick **Narrator**, and go. You get one vertical Short:
+intro card, `#5`...`#1` number cards (best last), a short narrator line before each moment (never over the reaction,
+stream audio ducked), an outro card, plus a posting kit with title, hashtags for every streamer and credit links.
+Use **Only FIND moments first** to pick and order the moments yourself in the picker window.
+**Save voice sample** writes `voice_sample.mp3` so you can hear the narrator first (default `en-US-BrianNeural`).
+
+Long marathon streams (6 h+) are scanned in resumable chunks (`--chunk-min`, default 90): only one chunk of
+audio is on disk at a time, and a rerun continues where it stopped.
+
 ## Find first, then clip (recommended)
 1. Tick **Only FIND moments first** (or `--find-only`): ClipForge saves one preview picture per moment
    (`moment_HH-MM-SS.jpg`, 10 frames each) plus `moments.txt`. Fast - nothing is rendered.
@@ -117,6 +128,11 @@ python clipforge.py "https://www.twitch.tv/videos/123456789" -n 8
 | `--layout auto` | default: stack if a facecam is found (auto-detected), else crop |
 | `--no-comments` | don't read YouTube comments for timestamps like "3:45 LMAO" |
 | `--no-bleep` | don't bleep swears in the first 5 s |
+| `--compile N --format top5\|best-of` | one compilation Short of the top N moments across all links |
+| `--narrator` / `--narrator-voice` / `--narration` | compilation voiceover (default voice en-US-BrianNeural; your own lines: `intro \| line1 \| ... \| outro`) |
+| `--voice-sample` | save voice_sample.mp3 of the narrator voice and exit |
+| `--per-stream N` | moments per link when several links are given |
+| `--chunk-min` | Smart scan chunk size (resumable, one chunk on disk at a time) |
 | `--find-only` | only find moments: preview picture per moment + moments.txt, no clips |
 | `--no-heatmap` | don't use YouTube's Most replayed graph |
 | `--keep-game-subs` | crop/stack: keep the bottom of the game picture (by default it's trimmed so the game's own subtitles don't show twice) |
