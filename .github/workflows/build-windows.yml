@@ -103,6 +103,9 @@ jobs:
           if ($comp.Count -ne 1) { throw "compilation video missing" }
           ./ffprobe.exe -v error -show_entries format=duration:stream=width,height -of csv=p=0 $comp[0].FullName
           if (!(Test-Path ($comp[0].FullName -replace '\.mp4$', '.txt'))) { throw "compilation posting kit missing" }
+          # sound preview (all built-in sounds incl. natural-voice hits online)
+          python clipforge.py --sfx-preview -o ci_sfx
+          if (!(Test-Path ci_sfx/sfx_preview.mp4)) { throw "sfx preview missing" }
           # narrator voice sample
           python clipforge.py --voice-sample -o ci_voice
           if (@(Get-ChildItem ci_voice -Filter "voice_sample.*").Count -ne 1) { throw "voice sample missing" }

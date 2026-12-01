@@ -1853,12 +1853,12 @@ def continent_of(places: list) -> str:
 
 
 MOODS = {   # mood -> (stings, sticker, sticker colour (ASS BGR), dark vignette?, label ideas)
-    "shock": (["dun", "boom"], "💀", "&H00FFFFFF&", True, ["No Way", "Total Shock", "Jump Scare", "Jaw Drop"]),
-    "funny": (["trombone", "boing"], "😭", "&H0000E5FF&", False, ["Can't Stop Laughing", "Biggest Fail", "Bro Lost It", "Instant Regret", "Comedy Gold"]),
-    "hype": (["horn", "boom"], "🔥", "&H000080FF&", False, ["Crowd Goes Crazy", "Pure Chaos", "Crowd Swarm", "Insane Hype", "Peak Energy", "Goes Viral"]),
-    "awkward": (["crickets", "scratch"], "😐", "&H00FFFFFF&", False, ["Awkward Silence", "Dead Silence", "Long Pause", "Nobody Moved", "Quiet Panic"]),
-    "deal": (["scratch", "boing"], "💸", "&H0000E000&", False, ["Haggle King", "Best Deal Ever", "Price Shock"]),
-    "wholesome": (["chime"], "❤️", "&H004040FF&", False, ["Wholesome Moment", "Made Their Day", "Pure Love", "Heart Melted"]),
+    "shock": (["skull", "v_ohno", "boom", "dun"], "💀", "&H00FFFFFF&", True, ["No Way", "Total Shock", "Jump Scare", "Jaw Drop"]),
+    "funny": (["v_bruh", "trombone", "boing"], "😭", "&H0000E5FF&", False, ["Can't Stop Laughing", "Biggest Fail", "Bro Lost It", "Instant Regret", "Comedy Gold"]),
+    "hype": (["horn", "v_ooh", "boom"], "🔥", "&H000080FF&", False, ["Crowd Goes Crazy", "Pure Chaos", "Crowd Swarm", "Insane Hype", "Peak Energy", "Goes Viral"]),
+    "awkward": (["crickets", "v_nah", "scratch"], "😐", "&H00FFFFFF&", False, ["Awkward Silence", "Dead Silence", "Long Pause", "Nobody Moved", "Quiet Panic"]),
+    "deal": (["cash", "scratch"], "💸", "&H0000E000&", False, ["Haggle King", "Best Deal Ever", "Price Shock"]),
+    "wholesome": (["v_aww", "chime"], "❤️", "&H004040FF&", False, ["Wholesome Moment", "Made Their Day", "Pure Love", "Heart Melted"]),
 }
 
 
@@ -1910,6 +1910,95 @@ def moment_label(m: dict, used: set) -> str:
         pool = [x for x in MOODS[m["mood"]][4] if x not in ("Close Call", "Almost Died", "Crowd Swarm")]
     ideas = [x for x in pool if x not in used] or [x for x in MOODS[m["mood"]][4] if x not in used] or pool
     return ideas[0]
+
+
+VOICE_HITS = {   # meme voice hits made with the natural (edge-tts) voices + pitch + reverb - generated, so yours to use
+    "v_bruh": ("bruh", ["en-US-GuyNeural"], 0.80),
+    "v_ohno": ("oh no.", ["en-US-AndrewNeural"], 0.92),
+    "v_nah": ("naaah.", ["en-US-BrianNeural"], 0.88),
+    "v_ooh": ("ooooooh!", ["en-US-GuyNeural", "en-US-AndrewNeural", "en-US-AriaNeural", "en-US-JennyNeural"], 1.0),
+    "v_aww": ("awwww.", ["en-US-AriaNeural", "en-US-JennyNeural", "en-US-GuyNeural"], 1.0),
+}
+SFX_KEYWORDS = {   # your own sound folder: filename words that fit each mood
+    "shock": ["skull", "boom", "vine", "oh no", "ohno", "dun", "scary", "shock", "omg"],
+    "funny": ["bruh", "laugh", "trombone", "boing", "fail", "haha", "lol", "clown"],
+    "hype": ["horn", "airhorn", "hype", "crowd", "ooh", "wow", "fire", "bass", "drop"],
+    "awkward": ["cricket", "scratch", "awkward", "silence", "huh"],
+    "deal": ["cash", "money", "ching", "coin", "register", "scratch"],
+    "wholesome": ["aww", "love", "chime", "heart", "cute"],
+}
+
+
+def make_voice_hits(workdir: Path) -> dict:
+    """Natural-voice meme hits ('bruh', 'oh no', crowd 'ooooh'...). Empty if the natural voices are offline."""
+    out = {}
+    for key, (text, voices, pitch) in VOICE_HITS.items():
+        parts = []
+        for j, v in enumerate(voices):
+            f = tts(text, workdir / f"{key}_{j}", v, mood="normal")
+            if not f or Path(f).suffix != ".mp3":   # only the natural voices - robotic ones sound bad
+                return {}
+            parts.append(f)
+        dst = workdir / f"{key}.wav"
+        ins, flt = [], []
+        for j, f in enumerate(parts):
+            ins += ["-i", str(f)]
+            pj = pitch * (1 + (j - len(parts) / 2) * 0.035)        # crowd: slightly different pitches/timing
+            flt.append(f"[{j}:a]aresample=48000,asetrate={int(48000 * pj)},aresample=48000,"
+                       f"adelay={j * 45}|{j * 45},aformat=channel_layouts=stereo[p{j}]")
+        mix = "".join(f"[p{j}]" for j in range(len(parts)))
+        flt.append(f"{mix}amix=inputs={len(parts)}:normalize=0,aecho=0.8:0.6:60|120:0.35|0.2,"
+                   f"loudnorm=I=-12:TP=-1,aresample=48000[a]")
+        run([FFMPEG, "-y", "-v", "error", *ins, "-filter_complex", ";".join(flt), "-map", "[a]", str(dst)])
+        out[key] = dst
+    return out
+
+
+def sound_library(workdir: Path) -> dict:
+    """All built-in end-of-moment sounds: name -> wav."""
+    import beats
+    lib = {k: beats.make_sting(k, workdir / f"sting_{k}") for k in
+           ("skull", "boom", "dun", "horn", "scratch", "trombone", "boing", "crickets", "cash", "chime")}
+    lib.update(make_voice_hits(workdir))
+    return lib
+
+
+def build_sfx_preview(outdir: Path, workdir: Path, font: str) -> Path:
+    """sfx_preview.mp4: every built-in sound back to back, its name on screen - listen once, then choose."""
+    import beats
+    lib = sound_library(workdir)
+    for k in ("riser", "whoosh", "ding", "pop", "smallboom", "basshit"):
+        lib[k] = beats.make_sting(k, workdir / f"fx_{k}")
+    names = list(lib)
+    ev, t, files = [], 0.0, []
+    for k in names:
+        d = probe(str(lib[k]))["duration"] + 0.5
+        ev.append(f"Dialogue: 0,{ass_time(t)},{ass_time(t + d)},A,,0,0,0,,{k.replace('v_', 'voice: ')}")
+        files.append((lib[k], t))
+        t += d
+    (workdir / "preview.ass").write_text("\n".join([
+        "[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080", "PlayResY: 1920", "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, "
+        "Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding",
+        f"Style: A,{font},110,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,6,0,5,40,40,0,1",
+        "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text", *ev, ""]),
+        encoding="utf-8")
+    ins, flt = [], []
+    for j, (f, at) in enumerate(files):
+        ins += ["-i", str(Path(f).resolve())]
+        ms = int(at * 1000)
+        flt.append(f"[{j + 1}:a]aresample=48000,aformat=channel_layouts=stereo,adelay={ms}|{ms}[s{j}]")
+    flt.append("".join(f"[s{j}]" for j in range(len(files))) +
+               f"amix=inputs={len(files)}:normalize=0,apad=whole_dur={t:.2f},alimiter=limit=0.95[a]")
+    out = outdir / "sfx_preview.mp4"
+    run([FFMPEG, "-y", "-v", "error", "-f", "lavfi", "-t", f"{t:.2f}", "-i", "color=c=0x202838:s=1080x1920:r=30",
+         *ins, "-filter_complex", ";".join(flt) + ";[0:v]ass=preview.ass,format=yuv420p[v]",
+         "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
+         "-c:a", "aac", "-b:a", "192k", "-t", f"{t:.2f}", str(out.resolve())], cwd=str(workdir))
+    log(f"Sound preview saved: {out} ({len(names)} sounds - names on screen)")
+    return out
 
 
 def moment_line(k: int, m: dict, total_n: int, fmt: str) -> str:
@@ -2069,7 +2158,10 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
     sting_files, custom_stings, transitions = [], False, True
     used_stings, used_stickers = set(), set()
     import beats as _bt
-    whoosh_f = _bt.make_sting("whoosh", workdir / "fx_whoosh").resolve()
+    fx = {k: _bt.make_sting(k, workdir / f"fx_{k}").resolve()
+          for k in ("whoosh", "ding", "pop", "smallboom", "basshit", "riser")}
+    whoosh_f = fx["whoosh"]
+    lib = {}
     if stings and stings != "off":
         sd = Path(stings)
         if sd.is_dir():
@@ -2077,11 +2169,29 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
                                  if p_.suffix.lower() in (".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"))
             custom_stings = bool(sting_files)
             if not sting_files:
-                log(f"  no sound files in {sd} - using the built-in stings")
+                log(f"  no sound files in {sd} - using the built-in sounds")
         if not sting_files:
-            import beats
-            order = ["boom", "scratch", "boing", "horn", "dun", "trombone", "crickets", "chime"]
-            sting_files = [beats.make_sting(k, workdir / f"sting_{k}") for k in order]
+            lib = sound_library(workdir)
+            if not any(k.startswith("v_") for k in lib):
+                log("  (voice hits like 'bruh' / crowd 'ooooh' need the natural voices = internet; using the rest)")
+            sting_files = list(lib.values())
+
+    def pick_sting(mood):
+        """Best match for the mood that hasn't been used in this Short yet, else any unused sound."""
+        if custom_stings:
+            def score(f_):
+                n_ = f_.stem.lower()
+                return sum(1 for w in SFX_KEYWORDS.get(mood, []) if w in n_)
+            pool = sorted((f_ for f_ in sting_files if f_ not in used_stings), key=score, reverse=True) or sting_files
+            used_stings.add(pool[0])
+            return pool[0]
+        keys = [k_ for k_ in MOODS[mood][0] if k_ in lib and k_ not in used_stings] or \
+            [k_ for k_ in lib if k_ not in used_stings] or [k_ for k_ in MOODS[mood][0] if k_ in lib]
+        if not keys:
+            return None
+        used_stings.add(keys[0])
+        return lib[keys[0]]
+
     for i, m in enumerate(chosen):
         num = len(chosen) - i
         ev = []
@@ -2090,19 +2200,9 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
                       f"{{\\fscx160\\fscy160\\t(0,180,\\fscx100\\fscy100)\\fad(0,250)}}#{num}")
         voice_f, vd = say(lines[i], f"seg{i}_vo")
         mood = m["mood"]
-        if sting_files and custom_stings:
-            st_f = sting_files[i % len(sting_files)]                       # your own sounds, one per moment
-        elif sting_files:
-            # every moment gets a DIFFERENT sting: first the ones that fit its mood, then any unused one
-            all_k = [f_.stem.replace("sting_", "") for f_ in sting_files]
-            opts = [k_ for k_ in MOODS[mood][0] if k_ not in used_stings] or \
-                [k_ for k_ in all_k if k_ not in used_stings] or MOODS[mood][0]
-            used_stings.add(opts[0])
-            st_f = next((f_ for f_ in sting_files if f_.stem == f"sting_{opts[0]}"), sting_files[0])
-        else:
-            st_f = None
+        st_f = pick_sting(mood) if sting_files else None
         st_d = probe(str(st_f))["duration"] if st_f else 0.0
-        at_sting = max(0.0, m["dur"] - st_d - 0.1)
+        at_sting = max(0.0, m["dur"] - min(st_d, 1.6) - 0.1)
         sticker, scol = MOODS[mood][1], MOODS[mood][2]
         if sticker in used_stickers:   # never the same sticker twice in one Short
             sticker, scol = next(((e, c_) for e, c_ in STICKER_POOL if e not in used_stickers), (sticker, scol))
@@ -2130,12 +2230,31 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
         if st_f:
             at = at_sting                                  # the sting ends the moment, right before the next #N
             ms = int(at * 1000)
-            duck.append((at, m["dur"], 0.3))
+            duck.append((at, m["dur"], 0.5))          # stream ~6 dB down under the sting
             cmd += ["-i", str(Path(st_f).resolve())]
-            af.append(f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.4,"
+            af.append(f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.0,"
+                      f"afade=t=out:st={max(0.0, m['dur'] - at - 0.15):.2f}:d=0.15,"
                       f"adelay={ms}|{ms},apad=whole_dur={m['dur']:.2f}[st]")
             mix.append("[st]")
             n_in += 1
+        def add_fx(path, at, gain, duck_to=0.6, dur_=0.6, label=""):
+            nonlocal n_in
+            ms_ = int(max(0.0, at) * 1000)
+            cmd.extend(["-i", str(path)])
+            af.append(f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo,volume={gain},"
+                      f"adelay={ms_}|{ms_},apad=whole_dur={m['dur']:.2f}[fx{n_in}]")
+            mix.append(f"[fx{n_in}]")
+            duck.append((max(0.0, at), min(m["dur"], at + dur_), duck_to))
+            n_in += 1
+        if fmt == "top5":
+            add_fx(fx["smallboom"], 0.05, 0.9, 0.7, 0.5)          # boom as the #N appears
+            if ranking_list:
+                add_fx(fx["ding"], 0.45, 0.6, 0.8, 0.4)           # ding as the list slot fills
+        pr = m.get("peak_rel", 0.0)
+        if pr > 1.0:
+            add_fx(fx["basshit"], max(0.0, pr - 0.05), 0.9, 0.7, 0.4)   # bass hit on the zoom punch / peak
+        if pr > 6.0:                                                    # riser under WAIT FOR IT, drops on the peak
+            add_fx(fx["riser"], max(0.2, pr - 2.4), 0.55, 0.75, 2.4)
         if i > 0 and transitions:   # white flash + whoosh between moments
             cmd += ["-i", str(whoosh_f)]
             af.append(f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.8,"
@@ -2166,7 +2285,7 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
             if not ok:
                 log(f"  WARNING: narrator line {i + 1} does not seem to be audible in the output - please report this")
         if st_f:
-            log(f"  moment {i + 1} ({mood}, \"{m['label']}\"): sting '{Path(st_f).stem.replace('sting_', '')}' "
+            log(f"  moment {i + 1} ({mood}, \"{m['label']}\"): sting '{Path(st_f).stem.replace('sting_', '').replace('v_', 'voice ')}' "
                 f"+ {sticker} at the end")
         pieces.append(seg)
     if narrator:
@@ -2572,6 +2691,8 @@ def main(argv=None):
                     help="compilation title header, two lines: 'TOP 5 CRAZIEST SPEED | MOMENTS IN ASIA' (default: automatic)")
     ap.add_argument("--no-ranking-list", dest="ranking_list", action="store_false",
                     help="top5: don't show the #5..#1 ranking list that fills in on screen")
+    ap.add_argument("--sfx-preview", action="store_true",
+                    help="save sfx_preview.mp4 (every built-in sound with its name on screen) in the output folder and exit")
     ap.add_argument("--voice-sample", action="store_true",
                     help="just save voice_sample.mp3 of the narrator voice in the output folder and exit")
     ap.add_argument("--keep-order", action="store_true",
@@ -2657,6 +2778,13 @@ def main(argv=None):
 
     outdir = Path(args.out).resolve()
     outdir.mkdir(parents=True, exist_ok=True)
+    if args.sfx_preview:
+        wd = Path(tempfile.mkdtemp(prefix="clipforge_sfx_"))
+        try:
+            build_sfx_preview(outdir, wd, pick_font(args.font))
+        finally:
+            shutil.rmtree(wd, ignore_errors=True)
+        return
     if args.voice_sample:
         f = tts("Top 5 craziest streamer moments. Number one is insane. Number 5... watch this.",
                 outdir / "voice_sample", args.narrator_voice, mood="hype")

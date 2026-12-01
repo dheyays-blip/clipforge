@@ -374,3 +374,176 @@ def whoosh():
 
 
 STINGS.update({"crickets": crickets, "chime": chime, "whoosh": whoosh})
+
+
+# ----------------------------------------------------------------------------- pro SFX (layered + real reverb)
+def reverb(x: np.ndarray, seconds: float = 1.6, wet: float = 0.35, damp: float = 6000.0, seed: int = 11):
+    """Convolution reverb with a synthetic room impulse (decaying, darkening noise), stereo output."""
+    rng = np.random.default_rng(seed)
+    n = int(seconds * SR)
+    t = np.arange(n) / SR
+    out = []
+    for ch in range(2):
+        ir = rng.standard_normal(n) * np.exp(-t / (seconds / 6.0))
+        # darken the tail: one-pole low-pass whose cutoff falls over time
+        y = np.empty(n)
+        acc = 0.0
+        a = np.exp(-2 * np.pi * np.linspace(damp, 900, n) / SR)
+        for i in range(n):
+            acc = a[i] * acc + (1 - a[i]) * ir[i]
+            y[i] = acc
+        y[: int(0.012 * SR)] *= np.linspace(0, 1, int(0.012 * SR))   # pre-delay feel
+        y /= np.sqrt((y ** 2).sum()) + 1e-9
+        size = len(x) + n
+        wet_sig = np.fft.irfft(np.fft.rfft(x, size) * np.fft.rfft(y, size), size)[:size]
+        dry = np.concatenate([x, np.zeros(n)])
+        out.append(dry * (1 - wet) + wet_sig * wet * 3.0)
+    o = np.vstack(out)
+    keep = len(x) + int(min(0.9, seconds * 0.45) * SR)          # short tail: the hit lands, then fades out
+    o = o[:, :keep]
+    fade = min(int(0.35 * SR), keep // 3)
+    o[:, -fade:] *= np.linspace(1, 0, fade) ** 2
+    return o / (np.abs(o).max() + 1e-9) * 0.95
+
+
+def _norm(x):
+    return x / (np.abs(x).max() + 1e-9) * 0.95
+
+
+def pro_vine_boom():
+    t = _t(1.6)
+    sub = np.sin(2 * np.pi * np.cumsum(40 + 110 * np.exp(-t / 0.045)) / SR) * np.exp(-t / 0.7)
+    body = np.tanh(4 * np.sin(2 * np.pi * np.cumsum(80 + 160 * np.exp(-t / 0.02)) / SR)) * np.exp(-t / 0.18)
+    click = np.random.default_rng(1).standard_normal(len(t)) * np.exp(-t / 0.004) * 0.6
+    return reverb(_norm(np.tanh(1.6 * (sub + 0.5 * body + click))), 1.4, 0.3)
+
+
+def pro_skull_hit():   # slowed + reverbed impact for 💀 moments
+    t = _t(2.2)
+    sub = np.sin(2 * np.pi * np.cumsum(32 + 70 * np.exp(-t / 0.08)) / SR) * np.exp(-t / 1.1)
+    metal = sum(np.sin(2 * np.pi * f * t) * np.exp(-t / d) for f, d in ((523, 0.5), (787, 0.35), (1243, 0.25)))
+    return reverb(_norm(np.tanh(2 * sub) + 0.18 * metal), 3.0, 0.55, damp=4000)
+
+
+def pro_air_horn():
+    parts = []
+    for d in (0.15, 0.15, 0.75):
+        t = _t(d)
+        vib = 1 + 0.006 * np.sin(2 * np.pi * 6.5 * t)
+        s = sum(_saw(f * vib * (1 + det), d, 16) * g
+                for f, g in ((466.16, 1.0), (587.33, 0.8), (698.46, 0.7)) for det in (-0.004, 0.0, 0.004))
+        s = np.tanh(2.2 * s) * np.minimum(1, t / 0.008) * np.minimum(1, (d - t) / 0.02)
+        parts += [s, np.zeros(int(0.045 * SR))]
+    return reverb(_norm(np.concatenate(parts)), 1.2, 0.25)
+
+
+def pro_record_scratch():
+    return reverb(_norm(record_scratch()), 0.6, 0.15)
+
+
+def pro_sad_trombone():
+    return reverb(_norm(sad_trombone()), 1.4, 0.3)
+
+
+def pro_boing():
+    return reverb(_norm(cartoon_boing()), 0.8, 0.2)
+
+
+def pro_crickets():
+    return reverb(_norm(crickets()), 1.8, 0.4, damp=3000)
+
+
+def pro_riser(dur: float = 2.0):
+    """'oh no' style riser: noise + rising tone swelling into the drop."""
+    t = _t(dur)
+    rng = np.random.default_rng(9)
+    noise = rng.standard_normal(len(t))
+    y, acc = np.empty_like(noise), 0.0
+    a = np.linspace(0.02, 0.5, len(t))
+    for i in range(len(t)):
+        acc += a[i] * (noise[i] - acc)
+        y[i] = acc
+    tone = sum(np.sin(2 * np.pi * np.cumsum(np.linspace(f, f * 3.2, len(t))) / SR) for f in (110, 165, 220))
+    return reverb(_norm((y * 1.2 + 0.35 * tone) * (t / dur) ** 2.4), 1.0, 0.3)
+
+
+def pro_ding():
+    t = _t(0.9)
+    s = sum(np.sin(2 * np.pi * f * t) * np.exp(-t / d) for f, d in ((1567.98, 0.5), (2093.0, 0.35), (3135.96, 0.2)))
+    return reverb(_norm(s * np.minimum(1, t / 0.002)), 0.9, 0.25)
+
+
+def pro_pop():
+    t = _t(0.12)
+    s = np.sin(2 * np.pi * np.cumsum(900 * np.exp(-t / 0.02) + 300) / SR) * np.exp(-t / 0.03)
+    return reverb(_norm(s), 0.4, 0.15)
+
+
+def pro_small_boom():
+    t = _t(0.7)
+    s = np.tanh(3 * np.sin(2 * np.pi * np.cumsum(50 + 100 * np.exp(-t / 0.03)) / SR)) * np.exp(-t / 0.25)
+    return reverb(_norm(s), 0.8, 0.2)
+
+
+def pro_bass_hit():
+    t = _t(0.5)
+    return reverb(_norm(np.tanh(3 * np.sin(2 * np.pi * np.cumsum(45 + 60 * np.exp(-t / 0.02)) / SR))
+                        * np.exp(-t / 0.18)), 0.5, 0.12)
+
+
+def pro_whoosh():
+    return reverb(_norm(whoosh()), 0.7, 0.3)
+
+
+def pro_cash():   # 'ka-ching' for deal moments
+    t = _t(0.9)
+    clank = np.random.default_rng(4).standard_normal(int(0.05 * SR)) * np.exp(-np.arange(int(0.05 * SR)) / SR / 0.01)
+    bell = sum(np.sin(2 * np.pi * f * t) * np.exp(-t / 0.35) for f in (2637, 3136, 3951))
+    s = np.zeros(len(t))
+    s[:len(clank)] += clank * 0.6
+    s[int(0.08 * SR):] += bell[: len(t) - int(0.08 * SR)] * 0.5
+    return reverb(_norm(s), 0.8, 0.25)
+
+
+PRO = {"boom": pro_vine_boom, "skull": pro_skull_hit, "horn": pro_air_horn, "scratch": pro_record_scratch,
+       "trombone": pro_sad_trombone, "boing": pro_boing, "crickets": pro_crickets, "riser": pro_riser,
+       "ding": pro_ding, "pop": pro_pop, "smallboom": pro_small_boom, "basshit": pro_bass_hit,
+       "whoosh": pro_whoosh, "cash": pro_cash, "dun": lambda: reverb(_norm(dramatic_dun()), 2.0, 0.35),
+       "chime": lambda: reverb(_norm(chime()), 1.5, 0.35)}
+
+
+def level(stereo: np.ndarray, target_db: float = -10.0) -> np.ndarray:
+    """Loudness of the audible part to ~target dB RMS (stream is ~-16 dB, so stings sit ~5 dB above it),
+    soft-limited below full scale, with tiny fades so nothing clicks."""
+    mono = stereo.mean(axis=0) if stereo.ndim == 2 else stereo
+    env = np.abs(mono)
+    active = mono[env > env.max() * 0.03] if env.max() > 0 else mono
+    rms = float(np.sqrt(np.mean(active ** 2))) + 1e-9
+    y = stereo * (10 ** (target_db / 20) / rms)
+    y = 0.89 * np.tanh(y / 0.89)                           # soft limit: peaks can never pass -1 dBFS
+    n = y.shape[-1]
+    fi, fo = min(int(0.006 * SR), n // 4), min(int(0.12 * SR), n // 3)
+    y[..., :fi] *= np.linspace(0, 1, fi)
+    y[..., n - fo:] *= np.linspace(1, 0, fo)
+    return y
+
+
+def write_wav(stereo: np.ndarray, out: Path) -> Path:
+    if stereo.ndim == 1:
+        stereo = np.vstack([stereo, stereo])
+    out = Path(out).with_suffix(".wav")
+    with wave.open(str(out), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes((np.clip(stereo, -1, 1).T * 32767).astype("<i2").tobytes())
+    return out
+
+
+def make_sting(kind: str, out: Path) -> Path:   # (replaces the earlier thin version)
+    gen = PRO.get(kind) or STINGS.get(kind) or pro_vine_boom
+    x = gen()
+    if x.ndim == 1:
+        x = np.vstack([x, x])
+    quiet = {"ding": -16.0, "pop": -16.0, "whoosh": -15.0, "smallboom": -13.0, "basshit": -13.0, "riser": -15.0}
+    return write_wav(level(x, quiet.get(kind, -10.0)), out)

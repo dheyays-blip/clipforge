@@ -162,6 +162,9 @@ class App(tk.Tk):
                   "air horn + 🔥, awkward = crickets + 😐, wholesome = chime + ❤️. Or Browse to a folder of your own "
                   "sounds (one per moment).", wraplength=560).grid(row=row, column=1, columnspan=2, sticky="w")
         row += 1
+        ttk.Button(f, text="Save sound preview (all built-in sounds, names on screen)",
+                   command=self.sfx_preview).grid(row=row, column=1, sticky="w", pady=3)
+        row += 1
         self.ranking = tk.BooleanVar(value=True)
         ttk.Checkbutton(f, text="Ranking list on screen (5. ... 1. fills in as each moment plays)",
                         variable=self.ranking).grid(row=row, column=1, sticky="w")
@@ -326,6 +329,13 @@ class App(tk.Tk):
         self.last_find = False
         argv = ["--voice-sample", "-o", out, "--narrator-voice", self.vars["narrator_voice"].get()]
         threading.Thread(target=self.worker, args=(argv, out), daemon=True).start()
+
+    def sfx_preview(self):
+        out = self.vars["out"].get().strip()
+        self.btn.config(state="disabled")
+        self.log.delete("1.0", "end")
+        self.last_find = False
+        threading.Thread(target=self.worker, args=(["--sfx-preview", "-o", out], out), daemon=True).start()
 
     def open_picker(self, out):
         """After 'find': tick the moments to keep, set their order, then make the clips / Short from them."""
