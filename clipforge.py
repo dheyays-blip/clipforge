@@ -39,6 +39,8 @@ import numpy as np
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 os.environ.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
 os.environ.setdefault("HF_HUB_VERBOSITY", "error")
+if getattr(sys, "frozen", False):   # packaged app: keep the Whisper models next to the app (e.g. on D:), not on C:
+    os.environ.setdefault("HF_HOME", str(Path(sys.executable).parent / "models"))
 import logging  # noqa: E402
 import warnings  # noqa: E402
 warnings.filterwarnings("ignore", module="huggingface_hub")
@@ -680,32 +682,112 @@ def chat_rate(src: str, meta: dict, workdir: Path, n_hops: int, offset: float = 
 
 
 CHAT_TIMES: dict = {}
+CHAT_NOTE = {"text": ""}
 
 
-def chat_times(src: str, meta: dict, workdir: Path):
-    """All chat-replay message times (seconds) of a link, downloaded once per run and reused for every moment."""
-    if src in CHAT_TIMES:
-        return CHAT_TIMES[src]
-    times = None
+def _yt_id(url: str):
+    m = re.search(r"(?:v=|youtu\.be/|/live/|/shorts/)([\w-]{11})", url)
+    return m.group(1) if m else None
+
+
+def youtube_chat_window(url: str, a: float, b: float, max_mb: float = 20.0, max_s: float = 60.0):
+    """Chat-replay message times between a and b seconds ONLY (seeks with playerOffsetMs, never the whole replay).
+    Stops at b, ~20 MB or ~60 s. None if it can't seek (then no chat is used - never a full download)."""
+    import time
+    import yt_dlp
+    from yt_dlp.networking import Request
+    from yt_dlp.extractor.youtube import YoutubeBaseInfoExtractor
+    vid = _yt_id(url)
+    if not vid:
+        return None
+    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+        ie = YoutubeBaseInfoExtractor(ydl)
+        page = ydl.urlopen(f"https://www.youtube.com/watch?v={vid}").read().decode("utf-8", "replace")
+        data, ytcfg = ie.extract_yt_initial_data(vid, page), ie.extract_ytcfg(vid, page)
+        cont = data["contents"]["twoColumnWatchNextResults"]["conversationBar"]["liveChatRenderer"][
+            "continuations"][0]["reloadContinuationData"]["continuation"]
+        api_key, ctx = ytcfg["INNERTUBE_API_KEY"], ytcfg["INNERTUBE_CONTEXT"]
+        visitor = (ctx.get("client") or {}).get("visitorData")
+        try:   # switch from "Top chat" to the full chat
+            p2 = ydl.urlopen("https://www.youtube.com/live_chat_replay?continuation=" + cont).read().decode(
+                "utf-8", "replace")
+            d2 = ie.extract_yt_initial_data(vid, p2)
+            cont = d2["continuationContents"]["liveChatContinuation"]["header"]["liveChatHeaderRenderer"][
+                "viewSelector"]["sortFilterSubMenuRenderer"]["subMenuItems"][1]["continuation"][
+                "reloadContinuationData"]["continuation"]
+        except Exception:
+            pass
+        api = "https://www.youtube.com/youtubei/v1/live_chat/get_live_chat_replay?key=" + api_key
+        headers = {**ie.generate_api_headers(ytcfg=ytcfg, visitor_data=visitor), "content-type": "application/json"}
+        times, got_bytes, t0, off_ms, first = [], 0, time.time(), int(max(0.0, a) * 1000), True
+        while cont and time.time() - t0 < max_s and got_bytes < max_mb * 1e6:
+            body = {"context": ctx, "continuation": cont, "currentPlayerState": {"playerOffsetMs": str(off_ms)}}
+            raw = ydl.urlopen(Request(api, data=json.dumps(body).encode(), headers=headers)).read()
+            got_bytes += len(raw)
+            lcc = (json.loads(raw).get("continuationContents") or {}).get("liveChatContinuation") or {}
+            last = None
+            for act in lcc.get("actions") or []:
+                r = act.get("replayChatItemAction")
+                if r and r.get("videoOffsetTimeMsec") is not None:
+                    last = int(r["videoOffsetTimeMsec"]) / 1000.0
+                    if a <= last <= b:
+                        times.append(last)
+            if last is None or last > b:
+                break
+            if first and last < a - 120:
+                return None        # the seek was ignored: would mean reading the whole replay -> give up
+            first = False
+            off_ms = max(off_ms + 1000, int(last * 1000))
+            try:
+                cont = lcc["continuations"][0]["liveChatReplayContinuationData"]["continuation"]
+            except (KeyError, IndexError, TypeError):
+                break
+        return times
+
+
+def chat_times(src: str, meta: dict, workdir: Path, a: float = 0.0, b: float | None = None):
+    """Chat message times for one hot window [a, b]. YouTube: only that window is fetched (capped).
+    Other sites: the whole chat replay only when the stream is <= 2 h (it's small then), else no chat."""
+    key = (src, int(a), int(b or 0))
+    if key in CHAT_TIMES:
+        return CHAT_TIMES[key]
     subs = {**(meta.get("subtitles") or {}), **(meta.get("automatic_captions") or {})}
-    key = next((k for k in ("live_chat", "rechat") if k in subs), None)
-    if key:
+    has = next((k for k in ("live_chat", "rechat") if k in subs), None)
+    total = float(meta.get("duration") or 0)
+    times = None
+    if not has:
+        CHAT_NOTE["text"] = "chat: none (no chat replay on this video)"
+    elif "youtube" in (meta.get("extractor_key") or "").lower() and b:
         try:
-            import yt_dlp
-            cdir = Path(tempfile.mkdtemp(prefix="chat_", dir=workdir))
-            log("  downloading the chat replay (once for this link) ...")
-            with yt_dlp.YoutubeDL({"skip_download": True, "writesubtitles": True, "subtitleslangs": [key],
-                                   "quiet": True, "outtmpl": str(cdir / "chat.%(ext)s")}) as ydl:
-                ydl.download([src])
-            f = next((x for x in cdir.glob("chat*") if x.is_file()), None)
-            if f:
-                _, times = parse_chat_file(f, 1, 0.0)
-                log(f"  chat replay: {len(times)} messages")
-            shutil.rmtree(cdir, ignore_errors=True)
+            times = youtube_chat_window(src, a, b)
+            CHAT_NOTE["text"] = (f"chat: {len(times)} messages in this window" if times is not None
+                                 else "chat: skipped (YouTube wouldn't jump to this time)")
         except Exception as e:
-            log(f"  (chat replay not available: {type(e).__name__})")
-    CHAT_TIMES[src] = times if times and len(times) >= 50 else None
-    return CHAT_TIMES[src]
+            CHAT_NOTE["text"] = f"chat: skipped ({type(e).__name__})"
+    elif total and total <= 2 * 3600:
+        full = CHAT_TIMES.get((src, "full"))
+        if full is None:
+            try:
+                import yt_dlp
+                cdir = Path(tempfile.mkdtemp(prefix="chat_", dir=workdir))
+                with yt_dlp.YoutubeDL({"skip_download": True, "writesubtitles": True, "subtitleslangs": [has],
+                                       "quiet": True, "outtmpl": str(cdir / "chat.%(ext)s")}) as ydl:
+                    ydl.download([src])
+                f = next((x for x in cdir.glob("chat*") if x.is_file()), None)
+                full = parse_chat_file(f, 1, 0.0)[1] if f else []
+                shutil.rmtree(cdir, ignore_errors=True)
+            except Exception:
+                full = []
+            CHAT_TIMES[(src, "full")] = full
+        times = [t for t in full if a <= t <= (b or 1e12)]
+        CHAT_NOTE["text"] = f"chat: {len(times)} messages in this window"
+    else:
+        CHAT_NOTE["text"] = "chat: skipped (stream over 2 h - whole replay would be huge)"
+    if times is not None and len(times) < 10:
+        times = None
+    CHAT_TIMES[key] = times
+    log(f"  {CHAT_NOTE['text']}")
+    return times
 
 
 def chat_curve(times, offset: float, n_hops: int) -> np.ndarray | None:
@@ -944,7 +1026,8 @@ def smart_scan(args, tr, src: str, workdir: Path, start=None, end=None, windows=
     vid = re.sub(r"[^\w-]", "_", str(meta.get("id") or abs(hash(src))))[:60]
     cache = (cache_root or workdir) / ".clipforge_cache" / vid
     cache.mkdir(parents=True, exist_ok=True)
-    chat_full = chat_rate(src, meta, workdir, int((total or e0) / HOP) + 1, 0.0)
+    chat_full = (chat_rate(src, meta, workdir, int((total or e0) / HOP) + 1, 0.0)
+                 if getattr(args, "chat_peaks", False) and total and total <= 2 * 3600 else None)
     n_cand = args.num * 4 if tr else args.num * 3
     parts, t_start, fresh = [], time.time(), 0
     for k, (a, b) in enumerate(chunks, 1):
@@ -2771,10 +2854,13 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
     scenes = analyze_scenes(src, len(loud), args.fast)
     score, silent = excitement_curve(loud, bright, scenes, boom)
     chat = None
-    if center is not None and re.match(r"^https?://", src_in):
-        # inside a hot section (Most replayed bar / rough time): chat spikes say WHICH second viewers reacted to
+    CHAT_NOTE["text"] = "chat: off (tick 'Use chat for exact peaks' to use it)"
+    if center is not None and re.match(r"^https?://", src_in) and getattr(args, "chat_peaks", False):
+        # inside a hot section (Most replayed bar / rough time): chat spikes say WHICH second viewers reacted to.
+        # Only this section's chat is fetched (+4 s: chat reacts after the moment)
         try:
-            chat = chat_curve(chat_times(src_in, fetch_meta(src_in), workdir), offset, len(score))
+            chat = chat_curve(chat_times(src_in, fetch_meta(src_in), workdir, offset, offset + dur + 4.0),
+                              offset, len(score))
         except Exception:
             chat = None
         if chat is not None:
@@ -2813,6 +2899,11 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
             break
     for c in final:
         c.peak_why = peak_signals(c, loud, scenes, chat, offset)
+        c.peak_why += "; signals used: " + ", ".join(
+            (["chat"] if chat is not None else []) + ["loudness/screams", "scene changes"] +
+            (["motion"] if args.motion_check else []) + (["hype words"] if c.hype_hits else []))
+        if chat is None:
+            c.peak_why += f" ({CHAT_NOTE['text']})"
         log(f"  {c.peak_why}")
     if not args.fixed_length:
         sl = smooth(loud, 0.7)
@@ -2981,6 +3072,9 @@ def main(argv=None):
                     help="compilation title header, two lines: 'TOP 5 CRAZIEST SPEED | MOMENTS IN ASIA' (default: automatic)")
     ap.add_argument("--no-ranking-list", dest="ranking_list", action="store_false",
                     help="top5: don't show the #5..#1 ranking list that fills in on screen")
+    ap.add_argument("--chat-peaks", action="store_true",
+                    help="use the chat replay to find the exact second inside each hot section (YouTube: only that "
+                         "window's chat is fetched; other sites only for streams up to 2 h)")
     ap.add_argument("--sound-pack", default=None, metavar="URL",
                     help="make a sound folder from a YouTube video with chapters (one mp3 per chapter) and exit")
     ap.add_argument("--sound-dir", default=None,
@@ -3073,7 +3167,8 @@ def main(argv=None):
     outdir = Path(args.out).resolve()
     outdir.mkdir(parents=True, exist_ok=True)
     if args.sound_pack:
-        wd = Path(tempfile.mkdtemp(prefix="clipforge_pack_"))
+        (outdir / ".clipforge_temp").mkdir(parents=True, exist_ok=True)
+        wd = Path(tempfile.mkdtemp(prefix="clipforge_pack_", dir=outdir / ".clipforge_temp"))
         try:
             tr_ = None
             try:
@@ -3086,7 +3181,8 @@ def main(argv=None):
             shutil.rmtree(wd, ignore_errors=True)
         return
     if args.sfx_preview:
-        wd = Path(tempfile.mkdtemp(prefix="clipforge_sfx_"))
+        (outdir / ".clipforge_temp").mkdir(parents=True, exist_ok=True)
+        wd = Path(tempfile.mkdtemp(prefix="clipforge_sfx_", dir=outdir / ".clipforge_temp"))
         try:
             build_sfx_preview(outdir, wd, pick_font(args.font))
         finally:

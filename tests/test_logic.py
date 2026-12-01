@@ -180,6 +180,18 @@ def test_sound_pack_names(tmp_path=None):
     print("sound pack ok:", names)
 
 
+def test_chat_never_full_download_on_long_streams():
+    c.CHAT_TIMES.clear()
+    meta = {"duration": 9 * 3600, "subtitles": {"rechat": [{}]}, "extractor_key": "TwitchVod"}
+    assert c.chat_times("https://www.twitch.tv/videos/1", meta, Path(tempfile.gettempdir()), 100, 300) is None
+    assert "over 2 h" in c.CHAT_NOTE["text"]
+    meta = {"duration": 3600, "extractor_key": "Youtube"}
+    assert c.chat_times("https://youtu.be/abcdefghijk", meta, Path(tempfile.gettempdir()), 100, 300) is None
+    assert "no chat replay" in c.CHAT_NOTE["text"]
+    assert c._yt_id("https://www.youtube.com/watch?v=9s6imDGjy08&t=5") == "9s6imDGjy08"
+    print("chat gating ok")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

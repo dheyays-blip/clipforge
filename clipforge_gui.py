@@ -115,6 +115,10 @@ class App(tk.Tk):
                         "Then put the timestamps you like in 'Timestamps' and run again to make just those clips",
                         variable=self.find_only).grid(row=row, column=1, columnspan=2, sticky="w")
         row += 1
+        self.chat_peaks = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="Use chat for exact peaks (slower; YouTube fetches only each hot section's chat)",
+                        variable=self.chat_peaks).grid(row=row, column=1, columnspan=2, sticky="w")
+        row += 1
 
         header("2. Output")
         add("Save clips to (needs free space)", "out", str(Path.home() / "ClipForge_output"), browse="dir")
@@ -294,6 +298,8 @@ class App(tk.Tk):
             cmd += ["--memes"]
         if self.find_only.get():
             cmd += ["--find-only"]
+        if self.chat_peaks.get():
+            cmd += ["--chat-peaks"]
         make = v.get("make", "")
         if make.startswith("Compilation"):
             cmd += ["--compile", v["num"] or "5", "--format", "top5" if "Top 5" in make else "best-of"]

@@ -32,6 +32,13 @@ jobs:
           Copy-Item $bin.FullName .
           Copy-Item (Join-Path $bin.DirectoryName "ffprobe.exe") .
 
+      - name: Download deno (JavaScript runtime yt-dlp needs for YouTube formats)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip" -OutFile deno.zip
+          Expand-Archive deno.zip -DestinationPath .
+          ./deno.exe --version
+
       - name: Logic tests (moment picking, comments, chat, censor)
         run: python tests/test_logic.py
 
@@ -120,10 +127,10 @@ jobs:
         run: >
           pyinstaller --noconfirm --windowed --name ClipForge
           --collect-all faster_whisper --collect-all ctranslate2 --collect-all onnxruntime
-          --collect-all tokenizers --collect-all edge_tts --collect-all yt_dlp
+          --collect-all tokenizers --collect-all edge_tts --collect-all yt_dlp --collect-all yt_dlp_ejs
           --collect-data certifi --collect-all cv2
           --hidden-import pyttsx3.drivers --hidden-import pyttsx3.drivers.sapi5 --hidden-import beats
-          --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;."
+          --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." --add-binary "deno.exe;."
           clipforge_gui.py
 
       - name: Smoke test (ffmpeg bundled, app imports)

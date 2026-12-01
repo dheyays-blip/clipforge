@@ -75,8 +75,9 @@ in posted Shorts can get copyright claims.
 3. Otherwise **Smart scan** (long videos) or a **full scan** (short videos), plus chat-replay spikes when the site has a chat replay.
 
 Inside a "Most replayed" bar (2-6 min wide on long streams) or around a rough typed time, ClipForge downloads the whole
-bar + 30 s each side and scores every half second by **chat messages per second** (chat replay, downloaded once per
-link), loudness jumps, scene changes and hype words. The chosen peak and its signal values go into `clip_XX.txt` (`PEAK:`).
+bar + 30 s each side and scores every half second by loudness jumps / screams, scene changes, motion and hype words,
+plus **chat messages per second** when **Use chat for exact peaks** (`--chat-peaks`, off by default) is ticked: on
+YouTube only that section's chat is fetched (max ~20 MB / 60 s per section); other sites only for streams up to 2 h. The chosen peak and its signal values go into `clip_XX.txt` (`PEAK:`).
 
 Each candidate is scored as **streamer hype x gameplay action**: crashouts (sustained yelling/laughing, dense swearing) and game events (explosions, crashes) count most; still maps/menus, black/loading screens and letterboxed cutscenes are ranked down.
 
