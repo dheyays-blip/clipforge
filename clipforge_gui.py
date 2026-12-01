@@ -151,10 +151,24 @@ class App(tk.Tk):
         self.captions = tk.BooleanVar(value=True)
         ttk.Checkbutton(f, text="Captions (Whisper)", variable=self.captions).grid(row=row, column=1, sticky="w")
         row += 1
-        header("4. Compilation narrator")
-        self.narrator = tk.BooleanVar(value=True)
-        ttk.Checkbutton(f, text="Narrator voiceover for compilations: intro, a short line before each moment "
-                        "(never over the reaction), outro", variable=self.narrator).grid(row=row, column=1, sticky="w")
+        header("4. Compilation style")
+        add("Title header (2 lines, optional)", "header", "")
+        ttk.Label(f, foreground="#666", text="e.g. TOP 5 CRAZIEST SPEED | MOMENTS IN ASIA  (empty = automatic from "
+                  "the streamer + countries)", wraplength=560).grid(row=row, column=1, columnspan=2, sticky="w")
+        row += 1
+        add("Sound at the end of each moment", "stings", "built-in (matched to the moment)", browse="dir",
+            widget="editcombo", values=["built-in (matched to the moment)", "off"])
+        ttk.Label(f, foreground="#666", text="Built-in: shock = deep boom + 💀, funny = trombone/boing + 😭, hype = "
+                  "air horn + 🔥, awkward = crickets + 😐, wholesome = chime + ❤️. Or Browse to a folder of your own "
+                  "sounds (one per moment).", wraplength=560).grid(row=row, column=1, columnspan=2, sticky="w")
+        row += 1
+        self.ranking = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f, text="Ranking list on screen (5. ... 1. fills in as each moment plays)",
+                        variable=self.ranking).grid(row=row, column=1, sticky="w")
+        row += 1
+        self.narrator = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="Narrator voiceover (off by default): intro, a short line before each moment, outro",
+                        variable=self.narrator).grid(row=row, column=1, sticky="w")
         row += 1
         add("Narrator voice", "narrator_voice", "en-US-BrianNeural", widget="combo",
             values=["en-US-BrianNeural", "en-US-AndrewNeural", "en-US-EricNeural", "en-US-RogerNeural",
@@ -273,6 +287,12 @@ class App(tk.Tk):
         make = v.get("make", "")
         if make.startswith("Compilation"):
             cmd += ["--compile", v["num"] or "5", "--format", "top5" if "Top 5" in make else "best-of"]
+            st = v.get("stings", "")
+            cmd += ["--stings", "off" if st == "off" else "builtin" if st.startswith("built-in") or not st else st]
+            if v.get("header"):
+                cmd += ["--header", v["header"]]
+            if not self.ranking.get():
+                cmd += ["--no-ranking-list"]
             if self.narrator.get():
                 cmd += ["--narrator", "--narrator-voice", v["narrator_voice"]]
                 if v["narration"]:
@@ -317,7 +337,7 @@ class App(tk.Tk):
         picks = sorted(json.loads(pj.read_text(encoding="utf-8")), key=lambda p: -p.get("score", 0))
         win = tk.Toplevel(self)
         win.title("Pick your moments")
-        win.geometry("820x520+60+40")
+        win.geometry("900x560+40+30")
         win.transient(self)
         win.lift()
         win.focus_force()
@@ -327,26 +347,32 @@ class App(tk.Tk):
         box = ttk.Frame(win)
         box.pack(fill="both", expand=True, padx=10)
         rows = []
-        for i, p in enumerate(picks):
-            keep = tk.BooleanVar(value=i < 5)
-            order = tk.StringVar(value=str(i + 1) if i < 5 else "")
+        ttk.Label(box, text="Keep").grid(row=0, column=0)
+        ttk.Label(box, text="Order").grid(row=0, column=1)
+        ttk.Label(box, text="Label on the list (2-4 words, optional)").grid(row=0, column=2, sticky="w")
+        for i, p in enumerate(picks, 1):
+            keep = tk.BooleanVar(value=i <= 5)
+            order = tk.StringVar(value=str(i) if i <= 5 else "")
+            label = tk.StringVar(value="")
             ttk.Checkbutton(box, variable=keep).grid(row=i, column=0)
             ttk.Entry(box, textvariable=order, width=4).grid(row=i, column=1, padx=4)
-            ttk.Label(box, text=f"{p['who']}  {p['time']}   score {p['score']:.2f}   {p.get('quote', '')[:60]}").grid(
-                row=i, column=2, sticky="w")
+            ttk.Entry(box, textvariable=label, width=22).grid(row=i, column=2, padx=4, sticky="w")
+            ttk.Label(box, text=f"{p['who']}  {p['time']}   score {p['score']:.2f}   {p.get('quote', '')[:40]}").grid(
+                row=i, column=3, sticky="w")
             ttk.Button(box, text="View", command=lambda f=p["sheet"]: os.startfile(str(Path(out) / f))
-                       if hasattr(os, "startfile") else None).grid(row=i, column=3, padx=4)
-            rows.append((keep, order, p))
+                       if hasattr(os, "startfile") else None).grid(row=i, column=4, padx=4)
+            rows.append((keep, order, p, label))
 
         def make():
-            chosen = [(int(o.get()) if o.get().strip().isdigit() else 999, i, p)
-                      for i, (k, o, p) in enumerate(rows) if k.get()]
+            chosen = [(int(o.get()) if o.get().strip().isdigit() else 999, i, p, lb.get().strip())
+                      for i, (k, o, p, lb) in enumerate(rows) if k.get()]
             if not chosen:
                 messagebox.showerror("ClipForge", "Tick at least one moment", parent=win)
                 return
             chosen.sort()
             self.links.delete("1.0", "end")
-            self.links.insert("1.0", "\n".join(f"{p['link']} | {p['time']}" for _, _, p in chosen))
+            self.links.insert("1.0", "\n".join(f"{p['link']} | {p['time']}" + (f" | {lb}" if lb else "")
+                                                for _, _, p, lb in chosen))
             self.vars["moments"].set("")
             self.find_only.set(False)
             self.keep_order_next = True

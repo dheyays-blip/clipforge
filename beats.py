@@ -294,3 +294,83 @@ def make_beep_track(duration: float, intervals: list, out: Path) -> Path:
         w.setframerate(SR)
         w.writeframes((buf.T * 32767).astype("<i2").tobytes())
     return out
+
+
+def record_scratch():
+    t = _t(0.55)
+    rng = np.random.default_rng(3)
+    n = rng.standard_normal(len(t))
+    sweep = np.sin(2 * np.pi * np.cumsum(900 * (1 - t / 0.55) ** 2 + 120) / SR)
+    env = np.exp(-t / 0.25)
+    y = np.empty_like(n)
+    acc = 0.0
+    alpha = np.linspace(0.6, 0.05, len(n))
+    for i in range(len(n)):
+        acc += alpha[i] * (n[i] - acc)
+        y[i] = acc
+    return (y * 1.2 + 0.5 * sweep) * env * 0.6
+
+
+def dramatic_dun():
+    parts = []
+    for f, d in ((146.83, 0.28), (138.59, 0.28), (110.0, 1.1)):   # dun dun DUNNN
+        t = _t(d)
+        s = sum(np.sin(2 * np.pi * f * k * t) / k for k in range(1, 7))
+        s += 0.5 * np.sin(2 * np.pi * f / 2 * t)
+        env = np.minimum(1, t / 0.01) * np.exp(-t / (0.9 if d > 0.5 else 0.25))
+        parts += [np.tanh(1.5 * s) * env, np.zeros(int(0.06 * SR))]
+    return np.concatenate(parts) * 0.45
+
+
+def cartoon_boing():
+    t = _t(0.8)
+    f = 220 + 160 * np.sin(2 * np.pi * 9 * t) * np.exp(-t / 0.35) + 120 * np.exp(-t / 0.1)
+    return np.sin(2 * np.pi * np.cumsum(f) / SR) * np.exp(-t / 0.35) * 0.6
+
+
+STINGS = {"boom": vine_boom, "scratch": record_scratch, "dun": dramatic_dun, "horn": air_horn,
+          "trombone": sad_trombone, "boing": cartoon_boing}
+
+
+def make_sting(kind: str, out: Path) -> Path:
+    s = STINGS.get(kind, vine_boom)()
+    buf = np.vstack([s, s])
+    buf /= max(1e-6, np.abs(buf).max()) / 0.9
+    out = Path(out).with_suffix(".wav")
+    with wave.open(str(out), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes((buf.T * 32767).astype("<i2").tobytes())
+    return out
+
+
+def crickets():
+    parts = []
+    for _ in range(3):
+        t = _t(0.09)
+        chirp = np.sin(2 * np.pi * 4300 * t) * np.sin(np.pi * t / 0.09) * (0.5 + 0.5 * np.sin(2 * np.pi * 60 * t))
+        parts += [chirp, np.zeros(int(0.05 * SR)), chirp, np.zeros(int(0.35 * SR))]
+    return np.concatenate(parts) * 0.5
+
+
+def chime():
+    t = _t(1.4)
+    s = sum(np.sin(2 * np.pi * f * t) * np.exp(-t / d) for f, d in ((1046.5, 0.9), (1318.5, 0.7), (1568.0, 0.6)))
+    return s / 3 * np.minimum(1, t / 0.005) * 0.8
+
+
+def whoosh():
+    t = _t(0.35)
+    rng = np.random.default_rng(5)
+    n = rng.standard_normal(len(t))
+    alpha = np.sin(np.pi * t / 0.35) * 0.5 + 0.02
+    y = np.empty_like(n)
+    acc = 0.0
+    for i in range(len(n)):
+        acc += alpha[i] * (n[i] - acc)
+        y[i] = acc
+    return y * np.sin(np.pi * t / 0.35) * 0.9
+
+
+STINGS.update({"crickets": crickets, "chime": chime, "whoosh": whoosh})

@@ -164,8 +164,10 @@ def parse_sources(text: str) -> list[tuple[str, list[float]]]:
             out.append((path.strip(), parse_moments(ts) if ts.strip() else []))
             continue
         if "|" in line:
-            link, _, ts = line.partition("|")
-            out.append((link.strip(), parse_moments(ts)))
+            link, _, rest_ = line.partition("|")
+            ts, _, lab = rest_.partition("|")
+            out.append((link.strip(), parse_moments(ts), lab.strip()) if lab.strip() else
+                       (link.strip(), parse_moments(ts)))
             continue
         parts = line.split()
         links = [p for p in parts if re.match(r"^https?://", p)]
@@ -1242,6 +1244,7 @@ def find_memes(words, start, D, avoid=(), max_events=2, gap=5.0):
 
 
 SOURCE_INFO = {"who": "", "game": "", "irl": False}   # filled from the link's metadata
+COMPILE_STYLE = {"on": False}
 
 
 def detect_game(title: str) -> str:
@@ -1354,6 +1357,8 @@ def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, wo
     cs = int(H * (0.040 if vertical else 0.06))
     ts = int(H * (0.040 if vertical else 0.06))
     mv = int(H * (0.13 if vertical else 0.07))   # lower third, small: the moment is the content
+    if COMPILE_STYLE["on"] and vertical:          # ranking Shorts: short centred captions
+        cs, mv = int(H * 0.048), int(H * 0.30)
     if layout == "stack":  # keep text off the streamer's face: put it on the seam below the facecam
         title_mv, comment_mv = int(H * 0.37), int(H * 0.45)
     else:
@@ -1842,6 +1847,30 @@ def continent_of(places: list) -> str:
     return conts.pop() if len(conts) == 1 and None not in conts else ""
 
 
+MOODS = {   # mood -> (stings, sticker, sticker colour (ASS BGR), dark vignette?, label ideas)
+    "shock": (["dun", "boom"], "💀", "&H00FFFFFF&", True, ["Close Call", "Pure Panic", "Jump Scare", "No Way"]),
+    "funny": (["trombone", "boing"], "😭", "&H0000E5FF&", False, ["Can't Stop Laughing", "Biggest Fail", "Bro Lost It"]),
+    "hype": (["horn", "boom"], "🔥", "&H000080FF&", False, ["Crowd Goes Crazy", "Pure Chaos", "Crowd Swarm", "Insane Hype"]),
+    "awkward": (["crickets", "scratch"], "😐", "&H00FFFFFF&", False, ["Awkward Silence", "Dead Silence"]),
+    "wholesome": (["chime"], "❤️", "&H004040FF&", False, ["Wholesome Moment", "Made His Day"]),
+}
+
+
+def moment_mood(m: dict) -> str:
+    """What kind of moment is this (picks the end sting, sticker and label)."""
+    text = ((m.get("text") or "") + " " + " ".join(m.get("hits") or [])).lower()
+    if re.search(r"\b(ha){2,}|lmao|lol|bruh|fail|हाहा|oops", text):
+        return "funny"
+    if re.search(r"aww|love you|thank you|cute|wholesome|so sweet|hug", text):
+        return "wholesome"
+    if re.search(r"oh my god|what the|no way|wtf|run|help|scream|dead|died|crash|scary|bachao|मर|बचाओ|"
+                 r"crashout|f\*\*k|fuck|shit", text):
+        return "shock"
+    if re.search(r"let'?s go|crowd|insane|goat|w\b|yes+|hype|chat|king|crazy", text):
+        return "hype"
+    return "hype" if m.get("score", 0) > 1.0 else "awkward"
+
+
 def moment_line(k: int, m: dict, total_n: int, fmt: str) -> str:
     """A short narrator line SPECIFIC to this moment (who, where, what happened), said before it plays."""
     who = m.get("who") or "This streamer"
@@ -1869,7 +1898,8 @@ def moment_line(k: int, m: dict, total_n: int, fmt: str) -> str:
 
 def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str = "best-of",
                       font: str = "Arial Black", max_total: float = 90.0, keep_order: bool = False,
-                      narrator: bool = False, voice: str = "en-US-BrianNeural", custom_lines: str = "") -> Path | None:
+                      narrator: bool = False, voice: str = "en-US-BrianNeural", custom_lines: str = "",
+                      stings: str = "builtin", ranking_list: bool = True, header: str = "") -> Path | None:
     """One vertical Short from the top-n moments (hard cuts).
     fmt='top5': big #N..#1 countdown cards, best LAST. fmt='best-of': no numbers, best first.
     narrator: intro card, a short line before each moment (stream audio ducked, never over the reaction),
@@ -1892,8 +1922,16 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
     places = list(dict.fromkeys(m["place"] for m in chosen if m["place"]))
     place = places[0] if len(places) == 1 else continent_of(places)
     who1 = whos[0] if len(whos) == 1 else "Streamer"
+    for m in chosen:
+        m["mood"] = moment_mood(m)
+    used_labels = set()
+    for m in chosen:   # 2-4 word label + emoji per moment (your own label from the picker wins)
+        if not m.get("label"):
+            ideas = [x for x in MOODS[m["mood"]][4] if x not in used_labels] or MOODS[m["mood"]][4]
+            m["label"] = ideas[0]
+        used_labels.add(m["label"])
     if fmt == "top5":
-        title = f"Ranking {who1}'s Craziest Moments 😭 Which one is #1? 👇"
+        title = f"Ranking {who1}'s Craziest {place + ' ' if place else ''}Moments 😭🔥"
         intro = (f"Top {len(chosen)} craziest {who1 if len(whos) == 1 else 'streamer'} moments"
                  f"{' in ' + place if place else ''}. Number one is insane.")
     else:
@@ -1930,6 +1968,10 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
             f"{max(6, numsize // 10)},4,5,40,40,0,1",
             f"Style: Big,{font},{ts},&H00FFFFFF,&H000000FF,&H00000000,&H96000000,-1,0,0,0,100,100,2,0,1,"
             f"{max(4, ts // 10)},3,5,70,70,0,1",
+            f"Style: Sticker,{font},{int(H * 0.12)},&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,"
+            f"{max(5, H // 220)},0,5,40,40,0,1",
+            f"Style: Wait,{font},{int(H * 0.04)},&H0000E5FF,&H000000FF,&H00000000,&H96000000,-1,0,0,0,100,100,2,0,1,"
+            f"{max(4, H // 300)},2,8,60,60,{int(H * 0.36)},1",
             "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
             *events, ""])
         (workdir / name).write_text(txt, encoding="utf-8")
@@ -1976,31 +2018,90 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
     if narrator:
         pieces.append(card(chosen[0]["file"], 0.5, (f"TOP {len(chosen)}" if fmt == "top5" else "1 IN A BILLION")
                            + f"\n{who1.upper() if len(whos) == 1 else 'STREAMER'} MOMENTS", intro, "intro"))
+    # sound stings at the end of each moment (built-in meme-style, or your own folder - one per moment)
+    sting_files, custom_stings, transitions = [], False, True
+    import beats as _bt
+    whoosh_f = _bt.make_sting("whoosh", workdir / "fx_whoosh").resolve()
+    if stings and stings != "off":
+        sd = Path(stings)
+        if sd.is_dir():
+            sting_files = sorted(p_ for p_ in sd.iterdir()
+                                 if p_.suffix.lower() in (".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"))
+            custom_stings = bool(sting_files)
+            if not sting_files:
+                log(f"  no sound files in {sd} - using the built-in stings")
+        if not sting_files:
+            import beats
+            order = ["boom", "scratch", "boing", "horn", "dun", "trombone", "crickets", "chime"]
+            sting_files = [beats.make_sting(k, workdir / f"sting_{k}") for k in order]
     for i, m in enumerate(chosen):
         num = len(chosen) - i
         ev = []
         if fmt == "top5":
             ev.append(f"Dialogue: 0,{ass_time(0.05)},{ass_time(1.6)},Num,,0,0,0,,"
                       f"{{\\fscx160\\fscy160\\t(0,180,\\fscx100\\fscy100)\\fad(0,250)}}#{num}")
-        ass_file(f"seg{i}.ass", ev)
         voice_f, vd = say(lines[i], f"seg{i}_vo")
+        mood = m["mood"]
+        if sting_files and custom_stings:
+            st_f = sting_files[i % len(sting_files)]                       # your own sounds, one per moment
+        elif sting_files:
+            prev = getattr(build_compilation, "_prev_sting", None)
+            opts = [k_ for k_ in MOODS[mood][0] if k_ != prev] or MOODS[mood][0]   # never the same twice in a row
+            st_f = next((f_ for f_ in sting_files if f_.stem == f"sting_{opts[0]}"), sting_files[0])
+            build_compilation._prev_sting = opts[0]
+        else:
+            st_f = None
+        st_d = probe(str(st_f))["duration"] if st_f else 0.0
+        at_sting = max(0.0, m["dur"] - st_d - 0.1)
+        sticker, scol = MOODS[mood][1], MOODS[mood][2]
+        if st_f:
+            ev.append(f"Dialogue: 2,{ass_time(at_sting)},{ass_time(m['dur'])},Sticker,,0,0,0,,"
+                      f"{{\\c{scol}\\fscx40\\fscy40\\t(0,150,\\fscx120\\fscy120)\\t(150,260,"
+                      f"\\fscx100\\fscy100)}}{sticker}")
+        if m.get("peak_rel", 0) > 6.0:   # payoff comes later: tell them to stay
+            ev.append(f"Dialogue: 2,{ass_time(0.2)},{ass_time(1.6)},Wait,,0,0,0,,{{\\fad(100,200)}}WAIT FOR IT...")
+        ass_file(f"seg{i}.ass", ev)
         seg = workdir / f"seg{i}.mp4"
         cmd = [FFMPEG, "-y", "-v", "error", "-i", str(Path(m["file"]).resolve())]
+        duck, mix, n_in = [], [], 1
+        af = []
         if voice_f:
-            # narrator right at the start (the setup part), stream audio ducked under it, full volume for the moment
-            # HARD duck: the stream drops to -20 dB while the narrator talks (IRL crowds are loud), then back
-            # to full volume for the moment itself; the voice is boosted and limited so it is always clear
-            a0, a1 = 0.08, 0.12 + vd + 0.15
-            cmd += ["-i", str(Path(voice_f).resolve()), "-filter_complex",
-                    f"[0:v]ass=seg{i}.ass,format=yuv420p[v];"
-                    f"[0:a]aresample=48000,aformat=channel_layouts=stereo,"
-                    f"volume=enable='between(t,{a0:.2f},{a1:.2f})':volume=0.1[duck];"
-                    f"[1:a]aresample=48000,aformat=channel_layouts=stereo,adelay=120|120,volume=2.4,"
-                    f"apad=whole_dur={m['dur']:.2f}[vo];"
-                    f"[duck][vo]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]",
-                    "-map", "[v]", "-map", "[a]"]
+            # narrator in the setup part; stream HARD-ducked (-20 dB) while it talks, full volume for the moment
+            duck.append((0.08, 0.12 + vd + 0.15, 0.1))
+            cmd += ["-i", str(Path(voice_f).resolve())]
+            af.append(f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo,adelay=120|120,volume=2.4,"
+                      f"apad=whole_dur={m['dur']:.2f}[vo]")
+            mix.append("[vo]")
+            n_in += 1
+        if st_f:
+            at = at_sting                                  # the sting ends the moment, right before the next #N
+            ms = int(at * 1000)
+            duck.append((at, m["dur"], 0.3))
+            cmd += ["-i", str(Path(st_f).resolve())]
+            af.append(f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.4,"
+                      f"adelay={ms}|{ms},apad=whole_dur={m['dur']:.2f}[st]")
+            mix.append("[st]")
+            n_in += 1
+        if i > 0 and transitions:   # white flash + whoosh between moments
+            cmd += ["-i", str(whoosh_f)]
+            af.append(f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.8,"
+                      f"apad=whole_dur={m['dur']:.2f}[wh]")
+            mix.append("[wh]")
+            n_in += 1
+        vfx = ""
+        if i > 0 and transitions:
+            vfx += ",fade=t=in:st=0:d=0.22:color=white"
+        if st_f and MOODS[mood][3]:
+            vfx += f",vignette=angle=PI/3:enable='between(t,{at_sting:.2f},{m['dur']:.2f})'"
+        if mix:
+            vol = "".join(f",volume=enable='between(t,{x:.2f},{y:.2f})':volume={g}" for x, y, g in duck)
+            graph = (f"[0:v]ass=seg{i}.ass{vfx},format=yuv420p[v];"
+                     f"[0:a]aresample=48000,aformat=channel_layouts=stereo{vol}[duck];" + ";".join(af) + ";"
+                     f"[duck]{''.join(mix)}amix=inputs={1 + len(mix)}:duration=first:normalize=0,"
+                     f"alimiter=limit=0.95[a]")
+            cmd += ["-filter_complex", graph, "-map", "[v]", "-map", "[a]"]
         else:
-            cmd += ["-vf", f"ass=seg{i}.ass,format=yuv420p"]
+            cmd += ["-vf", f"ass=seg{i}.ass{vfx},format=yuv420p"]
         cmd += [*enc, str(seg.resolve())]
         run(cmd, cwd=str(workdir))
         if voice_f:   # self-check: the narrated segment must actually differ from the original while it talks
@@ -2010,11 +2111,14 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
             ok = k > 100 and float(np.sqrt(np.mean((y[:k] - x[:k] * 0.1) ** 2))) > 0.3 * float(np.sqrt(np.mean(vo ** 2)) + 1e-6)
             if not ok:
                 log(f"  WARNING: narrator line {i + 1} does not seem to be audible in the output - please report this")
+        if st_f:
+            log(f"  moment {i + 1} ({mood}, \"{m['label']}\"): sting '{Path(st_f).stem.replace('sting_', '')}' "
+                f"+ {MOODS[mood][1]} at the end")
         pieces.append(seg)
     if narrator:
         last = chosen[-1]["file"]
-        pieces.append(card(last, max(0.0, chosen[-1]["dur"] - 0.6), "WHICH ONE WAS #1?" if fmt == "top5"
-                           else "WHICH ONE WAS THE BEST?", outro, "outro"))
+        pieces.append(card(last, max(0.0, chosen[-1]["dur"] - 0.6),
+                           ("WHICH ONE WAS #1?" if fmt == "top5" else "WHICH ONE WAS THE BEST?"), outro, "outro"))
     safe = re.sub(r"[^\w]+", "_", title.lower()).strip("_")[:50]
     out = outdir / f"COMPILATION_{safe}.mp4"
     # one clean re-encode so timestamps are continuous (stream-copy joins glitch on some phones)
@@ -2022,12 +2126,61 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
     for pc in pieces:
         cmd += ["-i", str(Path(pc).resolve())]
     n_p = len(pieces)
+    # one overlay for the whole Short: fixed 2-line title header, the #5..#1 ranking list that fills in,
+    # and FOLLOW FOR MORE only in the last 2 seconds
+    durs_p = [probe(str(pc))["duration"] for pc in pieces]
+    starts = [sum(durs_p[:j]) for j in range(len(durs_p))]
+    total_d = sum(durs_p)
+    first_seg = 1 if narrator else 0
+    n_m = len(chosen)
+    if header.strip():
+        h1, _, h2 = header.partition("|")
+    elif fmt == "top5":
+        h1 = f"TOP {n_m} CRAZIEST {(who1 if len(whos) == 1 else 'STREAMER').upper()}"
+        h2 = f"MOMENTS IN {place.upper()}" if place else "MOMENTS"
+    else:
+        h1, h2 = "1 IN A BILLION", f"{(who1 if len(whos) == 1 else 'STREAMER').upper()} MOMENTS"
+    hsz, lsz = int(H * 0.042), int(H * 0.03)
+    num_col = {5: "&H002020FF&", 4: "&H0000A5FF&", 3: "&H0000FFFF&", 2: "&H0000E000&", 1: "&H0000D7FF&"}
+    evs = [f"Dialogue: 3,{ass_time(0)},{ass_time(total_d)},Head,,0,0,0,,"
+           f"{ass_clean(h1.strip())}\\N{{\\c&H0000E5FF&}}{ass_clean(h2.strip())}"]
+    if fmt == "top5" and ranking_list:
+        def lab(m):
+            return ass_clean(m["label"][:22]) + " " + MOODS[m["mood"]][1]
+        for j in range(n_m):   # while moment j plays: revealed slots show their label, the rest stay empty
+            a_, b_ = starts[first_seg + j], starts[first_seg + j] + durs_p[first_seg + j]
+            rows = []
+            for slot in range(n_m, 0, -1):          # 5. at the top ... 1. at the bottom
+                idx = n_m - slot
+                col = num_col.get(slot, "&H00FFFFFF&")
+                txt = lab(chosen[idx]) if idx <= j else ""
+                rows.append(f"{{\\c{col}}}{slot}.{{\\c&H00FFFFFF&}} {txt}")
+            evs.append(f"Dialogue: 1,{ass_time(a_)},{ass_time(b_)},List,,0,0,0,,{{\\pos(28,{int(H * 0.17)})}}"
+                       + "\\N".join(rows))
+    evs.append(f"Dialogue: 4,{ass_time(max(0.0, total_d - 2.0))},{ass_time(total_d)},Follow,,0,0,0,,"
+               f"{{\\fad(150,0)\\fscx80\\fscy80\\t(0,180,\\fscx100\\fscy100)}}FOLLOW FOR MORE")
+    (workdir / "overlay.ass").write_text("\n".join([
+        "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {W}", f"PlayResY: {H}", "ScaledBorderAndShadow: yes",
+        "", "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, "
+        "Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding",
+        f"Style: Head,{font},{hsz},&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,92,100,1,0,1,"
+        f"{max(5, hsz // 8)},2,8,40,40,{int(H * 0.035)},1",
+        f"Style: List,{font},{lsz},&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,"
+        f"{max(3, lsz // 8)},1,7,20,20,0,1",
+        f"Style: Follow,{font},{int(H * 0.05)},&H00FFFFFF,&H000000FF,&H00000000,&H96000000,-1,0,0,0,100,100,2,0,1,"
+        f"{max(5, H // 260)},3,2,60,60,{int(H * 0.2)},1",
+        "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+        *evs, ""]), encoding="utf-8")
+    vfinal = "[vcat]ass=overlay.ass[vr];[vr]"
     norm = "".join(f"[{i}:v]scale={W}:{H},setsar=1,fps=30,format=yuv420p[v{i}];"
                    f"[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}];"
                    for i in range(n_p))
-    cmd += ["-filter_complex", norm + "".join(f"[v{i}][a{i}]" for i in range(n_p)) + f"concat=n={n_p}:v=1:a=1[v][a]",
+    cmd += ["-filter_complex", norm + "".join(f"[v{i}][a{i}]" for i in range(n_p))
+            + f"concat=n={n_p}:v=1:a=1[vcat][a];{vfinal}null[v]",
             "-map", "[v]", "-map", "[a]", *enc, "-movflags", "+faststart", str(out.resolve())]
-    run(cmd)
+    run(cmd, cwd=str(workdir))
     total = probe(str(out))["duration"]
     tags = ["#shorts"] + ["#" + re.sub(r"\W", "", w).lower() for w in whos][:6] + \
         ["#" + re.sub(r"\W", "", g).lower() for g in games][:2] + \
@@ -2192,7 +2345,7 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
                 end_t = c.end
             if args.compile:   # compilation moment: short lead-in, centred on the peak, your clip length
                 L = args.length
-                c.start = max(0.0, c.peak - min(6.0, 0.3 * L))
+                c.start = max(0.0, c.peak - min(4.0, 0.25 * L))   # a couple of seconds before the peak
                 c.end = min(max(end_t, c.start + L), c.start + args.max_len, dur)
             else:
                 c.start = max(c.start, c.peak - 10.0)          # short build-up, get to the point
@@ -2319,6 +2472,13 @@ def main(argv=None):
                     help="narrator voice (energetic, not deep): en-US-BrianNeural, en-US-AndrewNeural, ...")
     ap.add_argument("--narration", default=None,
                     help="your own narrator lines: 'intro | line for 1st moment | ... | outro' (empty = automatic)")
+    ap.add_argument("--stings", default="builtin",
+                    help="compilations: sound sting at the END of each moment - 'builtin' (vine boom, record scratch, "
+                         "boing, air horn, dun-dun-DUNN, sad trombone), 'off', or a folder of your own sounds")
+    ap.add_argument("--header", default=None,
+                    help="compilation title header, two lines: 'TOP 5 CRAZIEST SPEED | MOMENTS IN ASIA' (default: automatic)")
+    ap.add_argument("--no-ranking-list", dest="ranking_list", action="store_false",
+                    help="top5: don't show the #5..#1 ranking list that fills in on screen")
     ap.add_argument("--voice-sample", action="store_true",
                     help="just save voice_sample.mp3 of the narrator voice in the output folder and exit")
     ap.add_argument("--keep-order", action="store_true",
@@ -2392,8 +2552,9 @@ def main(argv=None):
                 log(f"'{val}' in 'scan {'from' if name == 'start' else 'to'}' is not a time like 1:00:00 - ignored"
                     + (" (put links in the Streams / videos box)" if re.match(r"^https?://", str(val).strip()) else ""))
                 setattr(args, name, None)
-    if args.compile:   # compilation moments: your Clip length, kept between 15 and 30 s
-        args.length = min(max(args.length, 15.0), 30.0)
+    COMPILE_STYLE["on"] = bool(args.compile)
+    if args.compile:   # compilation moments: your Clip length, kept between 15 and 25 s
+        args.length = min(max(args.length, 15.0), 25.0)
         args.max_len, args.min_len = args.length + 5.0, 10.0
 
     for exe in (FFMPEG, FFPROBE):
@@ -2446,7 +2607,9 @@ def main(argv=None):
             log(f"{len(sources)} links -> up to {per_src} moment(s) from each")
 
         outputs, durs, report, made = [], [], [], []
-        for si, (src_raw, line_moments) in enumerate(sources, 1):
+        for si, src_item in enumerate(sources, 1):
+            src_raw, line_moments = src_item[0], src_item[1]
+            line_labels = [src_item[2]] if len(src_item) > 2 else []
             if len(sources) > 1:
                 log(f"##### Link {si}/{len(sources)}: {src_raw}")
             sargs = args
@@ -2526,6 +2689,7 @@ def main(argv=None):
                         made.append({"file": out, "score": c.score, "who": SOURCE_INFO["who"], "dur": d_out,
                                      "game": SOURCE_INFO["game"], "link": link,
                                      "hits": list(c.hype_hits), "text": c.text,
+                                     "peak_rel": c.peak - c.start, "label": line_labels.pop(0) if line_labels else "",
                                      "title": (fetch_meta(src_in).get("title") if is_url else "") or ""})
                         try:
                             write_post_kit(out, title, c, offset, src_in,
@@ -2545,7 +2709,8 @@ def main(argv=None):
         if args.compile and len(made) >= 2:
             comp = build_compilation(made, args.compile, outdir, workdir, fmt=args.format, font=font,
                                      keep_order=args.keep_order, narrator=args.narrator,
-                                     voice=args.narrator_voice, custom_lines=args.narration or "")
+                                     voice=args.narrator_voice, custom_lines=args.narration or "",
+                                     stings=args.stings, ranking_list=args.ranking_list, header=args.header or "")
             if comp:
                 log(f"Compilation: {comp}")
         if args.reel and len(outputs) > 1:

@@ -45,8 +45,11 @@ python clipforge.py "https://www.twitch.tv/videos/2939504732" -m "3:00:35, 1:22:
 ## Compilations (Top 5 / 1 in a billion)
 Put several streams/videos in the box, one per line (optionally with timestamps: `link | 3:00:35, 1:22:10`),
 choose **What to make** = Best-of or Top 5 countdown, tick **Narrator**, and go. You get one vertical Short:
-intro card, `#5`...`#1` number cards (best last), a short narrator line before each moment (never over the reaction,
-stream audio ducked), an outro card, plus a posting kit with title, hashtags for every streamer and credit links.
+a fixed two-line title header, a ranking list on the left that fills in (`5.` ... `1.`, coloured numbers + label),
+`#N` cards, white flash + whoosh between moments, and a meme sting + sticker at the END of each moment matched to its
+mood (shock = deep boom + 💀 + dark edges, funny = trombone/boing + 😭, hype = air horn + 🔥, awkward = crickets + 😐,
+wholesome = chime + ❤️; or your own sounds folder with `--stings DIR`). `FOLLOW FOR MORE` only in the last 2 s.
+Optional narrator (`--narrator`, off by default), plus a posting kit with title, hashtags for every streamer and credit links.
 Use **Only FIND moments first** to pick and order the moments yourself in the picker window.
 **Save voice sample** writes `voice_sample.mp3` so you can hear the narrator first (default `en-US-BrianNeural`).
 
