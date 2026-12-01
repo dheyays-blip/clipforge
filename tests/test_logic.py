@@ -91,6 +91,16 @@ def test_slurs_removed_not_starred():
     assert c.censor("what the fuck") == "what the f**k"
 
 
+def test_log_survives_non_utf8_console():
+    import io, contextlib
+    raw = io.BytesIO()
+    cp = io.TextIOWrapper(raw, encoding="cp1252")
+    with contextlib.redirect_stdout(cp):
+        c.log("sting + \U0001f610 at the end")
+    cp.flush()
+    assert b"sting" in raw.getvalue()
+
+
 def test_censor():
     assert c.censor("WHAT THE FUCK") == "WHAT THE F**K"
     assert c.censor("assassin class") == "assassin class"

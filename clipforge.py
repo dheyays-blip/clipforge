@@ -94,7 +94,12 @@ HOOK_LINES = ["Wait for it...", "You will not believe what happens next.",
 
 # ----------------------------------------------------------------------------- utils
 def log(msg: str) -> None:
-    print(f"[clipforge] {msg}", flush=True)
+    line = f"[clipforge] {msg}"
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError:   # old Windows consoles (cp1252) can't show emoji - never crash over a log line
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(line.encode(enc, "replace").decode(enc, "replace"), flush=True)
 
 
 def run(cmd: list[str], cwd: str | None = None) -> subprocess.CompletedProcess:
