@@ -1853,17 +1853,22 @@ def continent_of(places: list) -> str:
 
 
 MOODS = {   # mood -> (stings, sticker, sticker colour (ASS BGR), dark vignette?, label ideas)
-    "shock": (["dun", "boom"], "💀", "&H00FFFFFF&", True, ["Close Call", "Pure Panic", "Jump Scare", "No Way"]),
-    "funny": (["trombone", "boing"], "😭", "&H0000E5FF&", False, ["Can't Stop Laughing", "Biggest Fail", "Bro Lost It"]),
-    "hype": (["horn", "boom"], "🔥", "&H000080FF&", False, ["Crowd Goes Crazy", "Pure Chaos", "Crowd Swarm", "Insane Hype"]),
-    "awkward": (["crickets", "scratch"], "😐", "&H00FFFFFF&", False, ["Awkward Silence", "Dead Silence"]),
-    "wholesome": (["chime"], "❤️", "&H004040FF&", False, ["Wholesome Moment", "Made His Day"]),
+    "shock": (["dun", "boom"], "💀", "&H00FFFFFF&", True, ["Close Call", "Pure Panic", "Jump Scare", "No Way", "Almost Died", "Total Shock"]),
+    "funny": (["trombone", "boing"], "😭", "&H0000E5FF&", False, ["Can't Stop Laughing", "Biggest Fail", "Bro Lost It", "Instant Regret", "Comedy Gold"]),
+    "hype": (["horn", "boom"], "🔥", "&H000080FF&", False, ["Crowd Goes Crazy", "Pure Chaos", "Crowd Swarm", "Insane Hype", "Peak Energy", "Goes Viral"]),
+    "awkward": (["crickets", "scratch"], "😐", "&H00FFFFFF&", False, ["Awkward Silence", "Dead Silence", "Long Pause", "Nobody Moved", "Quiet Panic"]),
+    "wholesome": (["chime"], "❤️", "&H004040FF&", False, ["Wholesome Moment", "Made Their Day", "Pure Love", "Heart Melted"]),
 }
+
+
+CROWD_RE = r"crowd|people|everyone|fans|swarm|mob|chasing|chase|they're running|so many|security|police|stampede"
 
 
 def moment_mood(m: dict) -> str:
     """What kind of moment is this (picks the end sting, sticker and label)."""
     text = ((m.get("text") or "") + " " + " ".join(m.get("hits") or [])).lower()
+    if re.search(CROWD_RE, text):
+        return "hype"
     if re.search(r"\b(ha){2,}|lmao|lol|bruh|fail|हाहा|oops", text):
         return "funny"
     if re.search(r"aww|love you|thank you|cute|wholesome|so sweet|hug", text):
@@ -1909,13 +1914,20 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
     fmt='top5': big #N..#1 countdown cards, best LAST. fmt='best-of': no numbers, best first.
     narrator: intro card, a short line before each moment (stream audio ducked, never over the reaction),
     and an outro card. Writes a posting kit with a hook title, hashtags and credits."""
-    pick = list(made)[:max(2, n)] if keep_order else sorted(made, key=lambda m: m["score"], reverse=True)[:max(2, n)]
-    chosen, total = [], 0.0
-    for m in pick:
-        if total + m["dur"] > max_total and len(chosen) >= 2:
-            break
-        chosen.append(m)
-        total += m["dur"]
+    if keep_order:   # your picks / typed timestamps: keep EVERY one, in your order, never re-ranked
+        chosen = list(made)
+        total = sum(m["dur"] for m in chosen)
+        if len(made) < n:
+            log(f"  note: asked for {n} moments but only {len(made)} could be made (see the log above)")
+    else:
+        pick = sorted(made, key=lambda m: m["score"], reverse=True)[:max(2, n)]
+        chosen, total = [], 0.0
+        for m in pick:
+            if total + m["dur"] > max_total and len(chosen) >= 2:
+                log(f"  dropped a lower-scoring moment to keep the Short under {max_total:.0f}s")
+                break
+            chosen.append(m)
+            total += m["dur"]
     if len(chosen) < 2:
         return None
     if fmt == "top5" and not keep_order:
@@ -1932,7 +1944,10 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
     used_labels = set()
     for m in chosen:   # 2-4 word label + emoji per moment (your own label from the picker wins)
         if not m.get("label"):
-            ideas = [x for x in MOODS[m["mood"]][4] if x not in used_labels] or MOODS[m["mood"]][4]
+            pool = MOODS[m["mood"]][4]
+            if re.search(CROWD_RE, (m.get("text") or "").lower()):
+                pool = ["Crowd Swarm", "Fans Go Crazy", "Mobbed By Fans", "Chased By Crowd"] + pool
+            ideas = [x for x in pool if x not in used_labels] or pool
             m["label"] = ideas[0]
         used_labels.add(m["label"])
     if fmt == "top5":
@@ -2140,6 +2155,7 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
     n_m = len(chosen)
     if header.strip():
         h1, _, h2 = header.partition("|")
+        h1 = re.sub(r"(?i)\bTOP\s*\d+\b", f"TOP {n_m}", h1)   # the number always matches the moments shown
     elif fmt == "top5":
         h1 = f"TOP {n_m} CRAZIEST {(who1 if len(whos) == 1 else 'STREAMER').upper()}"
         h2 = f"MOMENTS IN {place.upper()}" if place else "MOMENTS"
@@ -2252,6 +2268,29 @@ def make_review_sheet(out: Path):
          "-frames:v", "1", "-q:v", "3", str(out.with_name(out.stem + "_sheet.jpg"))])
 
 
+def finals_from_compilation(comp: Path, platforms: list, outdir: Path, workdir: Path) -> list[Path]:
+    """Compilation mode: every FINAL_* is the finished compilation (header, list, stings...), split into
+    parts only where a platform is shorter (Snapchat 60 s)."""
+    d = probe(str(comp))["duration"]
+    finals = []
+    for key in platforms:
+        name, limit = PLATFORMS[key]
+        if d <= limit:
+            dst = outdir / f"FINAL_{name}.mp4"
+            shutil.copyfile(comp, dst)
+            finals.append(dst)
+            continue
+        parts = int(-(-d // limit))
+        step = d / parts
+        for k in range(parts):
+            dst = outdir / f"FINAL_{name}_part{k + 1}.mp4"
+            run([FFMPEG, "-y", "-v", "error", "-ss", f"{k * step:.3f}", "-t", f"{step:.3f}", "-i", str(comp),
+                 "-c:v", "libx264", "-crf", "20", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(dst)])
+            finals.append(dst)
+    return finals
+
+
 def build_finals(clips_out: list[Path], durs: list[float], platforms: list[str],
                  outdir: Path, workdir: Path) -> list[Path]:
     """One FINAL video per platform, split into parts if it is longer than the platform allows."""
@@ -2351,7 +2390,10 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
             if args.compile:   # compilation moment: short lead-in, centred on the peak, your clip length
                 L = args.length
                 c.start = max(0.0, c.peak - min(4.0, 0.25 * L))   # a couple of seconds before the peak
-                c.end = min(max(end_t, c.start + L), c.start + args.max_len, dur)
+                # end once the reaction dies down (no filler), but keep the moment between 15 s and your length
+                c.end = min(max(end_t, c.peak + 4.0), c.start + L, dur)
+                if c.end - c.start < 15.0:
+                    c.end = min(dur, c.start + 15.0)
             else:
                 c.start = max(c.start, c.peak - 10.0)          # short build-up, get to the point
                 c.end = min(max(end_t, c.peak + 3.0), c.start + 35.0, dur)
@@ -2606,6 +2648,8 @@ def main(argv=None):
 
         # several links (e.g. different streamers for a compilation) can be given, separated by spaces/commas
         sources = parse_sources(args.input)   # [(link_or_file, [timestamps])]
+        if args.compile and any(len(x) > 1 and x[1] for x in sources):
+            args.keep_order = True   # typed timestamps: line 1 = first moment (#N), last line = #1
         want = args.compile or args.num
         per_src = args.per_stream or max(1, -(-want // len(sources)))
         if len(sources) > 1:
@@ -2711,6 +2755,7 @@ def main(argv=None):
                                        "score": round(c.score, 3), "hype_words": c.hype_hits, "transcript": c.text})
                 finally:
                     remove_dir(jdir)  # free the space right away
+        comp = None
         if args.compile and len(made) >= 2:
             comp = build_compilation(made, args.compile, outdir, workdir, fmt=args.format, font=font,
                                      keep_order=args.keep_order, narrator=args.narrator,
@@ -2718,7 +2763,11 @@ def main(argv=None):
                                      stings=args.stings, ranking_list=args.ranking_list, header=args.header or "")
             if comp:
                 log(f"Compilation: {comp}")
-        if args.reel and len(outputs) > 1:
+        if args.reel and comp:
+            plats = list(PLATFORMS) if args.platform == "all" else [args.platform]
+            for f in finals_from_compilation(comp, plats, outdir, workdir):
+                log(f"Final video: {f}")
+        elif args.reel and len(outputs) > 1 and not args.compile:
             plats = list(PLATFORMS) if args.platform == "all" else [args.platform]
             for f in build_finals(outputs, durs, plats, outdir, workdir):
                 log(f"Final video: {f}")
