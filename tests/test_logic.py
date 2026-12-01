@@ -73,6 +73,18 @@ def test_sources_and_narration():
     assert c.moment_line(1, m, 5, "top5").startswith("And number one")
 
 
+def test_bad_scan_range_is_ignored():
+    import io, contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        try:
+            c.main(["--voice-sample", "-o", tempfile.mkdtemp(), "--start", "https://www.twitch.tv/videos/1",
+                    "--end", "abc"])
+        except SystemExit:
+            pass
+    assert "is not a time" in buf.getvalue()
+
+
 def test_censor():
     assert c.censor("WHAT THE FUCK") == "WHAT THE F**K"
     assert c.censor("assassin class") == "assassin class"

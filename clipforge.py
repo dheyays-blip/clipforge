@@ -2325,6 +2325,15 @@ def main(argv=None):
                     help="download quality for URLs (default 720 - smaller and faster)")
     ap.set_defaults(flash=False, auto_title=False)
     args = ap.parse_args(argv)
+    for name in ("start", "end"):   # "...or scan from / to" must be a time - a link there must not crash the run
+        val = getattr(args, name)
+        if val is not None and str(val).strip():
+            try:
+                parse_time(val)
+            except (ValueError, TypeError):
+                log(f"'{val}' in 'scan {'from' if name == 'start' else 'to'}' is not a time like 1:00:00 - ignored"
+                    + (" (put links in the Streams / videos box)" if re.match(r"^https?://", str(val).strip()) else ""))
+                setattr(args, name, None)
     if args.compile:   # compilation segments are short: ~8-15 s each
         args.length, args.max_len, args.min_len = 12.0, 15.0, 8.0
 
