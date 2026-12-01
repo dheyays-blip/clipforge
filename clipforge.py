@@ -1853,32 +1853,63 @@ def continent_of(places: list) -> str:
 
 
 MOODS = {   # mood -> (stings, sticker, sticker colour (ASS BGR), dark vignette?, label ideas)
-    "shock": (["dun", "boom"], "💀", "&H00FFFFFF&", True, ["Close Call", "Pure Panic", "Jump Scare", "No Way", "Almost Died", "Total Shock"]),
+    "shock": (["dun", "boom"], "💀", "&H00FFFFFF&", True, ["No Way", "Total Shock", "Jump Scare", "Jaw Drop"]),
     "funny": (["trombone", "boing"], "😭", "&H0000E5FF&", False, ["Can't Stop Laughing", "Biggest Fail", "Bro Lost It", "Instant Regret", "Comedy Gold"]),
     "hype": (["horn", "boom"], "🔥", "&H000080FF&", False, ["Crowd Goes Crazy", "Pure Chaos", "Crowd Swarm", "Insane Hype", "Peak Energy", "Goes Viral"]),
     "awkward": (["crickets", "scratch"], "😐", "&H00FFFFFF&", False, ["Awkward Silence", "Dead Silence", "Long Pause", "Nobody Moved", "Quiet Panic"]),
+    "deal": (["scratch", "boing"], "💸", "&H0000E000&", False, ["Haggle King", "Best Deal Ever", "Price Shock"]),
     "wholesome": (["chime"], "❤️", "&H004040FF&", False, ["Wholesome Moment", "Made Their Day", "Pure Love", "Heart Melted"]),
 }
 
 
-CROWD_RE = r"crowd|people|everyone|fans|swarm|mob|chasing|chase|they're running|so many|security|police|stampede"
+CROWD_RE = (r"crowd|fans|swarm|mob\b|chasing|chased|security|stampede|so many people|everyone'?s here|"
+            r"they'?re running at|get back|move back")
+DEAL_RE = r"how much|price|bargain|haggl|cheap|expensive|discount|dollars?|rupees?|pesos?|i'?ll pay|buy it|bought"
+DANGER_RE = r"\bfell\b|\bfall\b|almost (died|fell|got hit)|watch out|careful|crash(ed)?|hit me|bleeding|hurt|slipped"
+
+
+STICKER_POOL = [("💀", "&H00FFFFFF&"), ("😭", "&H0000E5FF&"), ("🔥", "&H000080FF&"), ("😱", "&H0000E5FF&"),
+                ("🤯", "&H000080FF&"), ("👑", "&H0000D7FF&"), ("😐", "&H00FFFFFF&"), ("💸", "&H0000E000&"),
+                ("❤️", "&H004040FF&"), ("⚡", "&H0000FFFF&")]
 
 
 def moment_mood(m: dict) -> str:
     """What kind of moment is this (picks the end sting, sticker and label)."""
     text = ((m.get("text") or "") + " " + " ".join(m.get("hits") or [])).lower()
+    if re.search(DEAL_RE, text):
+        return "deal"
     if re.search(CROWD_RE, text):
         return "hype"
+    if re.search(DANGER_RE, text):
+        return "shock"
     if re.search(r"\b(ha){2,}|lmao|lol|bruh|fail|हाहा|oops", text):
         return "funny"
     if re.search(r"aww|love you|thank you|cute|wholesome|so sweet|hug", text):
         return "wholesome"
-    if re.search(r"oh my god|what the|no way|wtf|run|help|scream|dead|died|crash|scary|bachao|मर|बचाओ|"
-                 r"crashout|f\*\*k|fuck|shit", text):
+    if re.search(r"oh my god|what the|no way|wtf|scream|scary|bachao|मर|बचाओ|crashout|f\*\*k|fuck|shit", text):
         return "shock"
-    if re.search(r"let'?s go|crowd|insane|goat|w\b|yes+|hype|chat|king|crazy", text):
+    if re.search(r"let'?s go|insane|goat|w\b|yes+|hype|chat|king|crazy", text):
         return "hype"
     return "hype" if m.get("score", 0) > 1.0 else "awkward"
+
+
+def moment_label(m: dict, used: set) -> str:
+    """2-4 word label that matches what happens (danger labels only when there was real danger)."""
+    text = (m.get("text") or "").lower()
+    if re.search(DEAL_RE, text):
+        pool = ["Haggle King", "Best Deal Ever", "Price Shock", "Bargain Master"]
+    elif re.search(CROWD_RE, text):
+        pool = ["Crowd Swarm", "Fans Go Crazy", "Mobbed By Fans", "Chased By Crowd"]
+    elif m["mood"] == "shock" and re.search(DANGER_RE, text):
+        pool = ["Close Call", "Almost Died", "Pure Panic"]
+    elif m["mood"] == "shock":
+        pool = ["No Way", "Total Shock", "Can't Believe It", "Jaw Drop"]
+    elif re.search(r"crazy|insane|wild", text):
+        pool = ["This Is Crazy", "Pure Chaos", "Insane Scenes", "Peak Energy"]
+    else:
+        pool = [x for x in MOODS[m["mood"]][4] if x not in ("Close Call", "Almost Died", "Crowd Swarm")]
+    ideas = [x for x in pool if x not in used] or [x for x in MOODS[m["mood"]][4] if x not in used] or pool
+    return ideas[0]
 
 
 def moment_line(k: int, m: dict, total_n: int, fmt: str) -> str:
@@ -1944,11 +1975,7 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
     used_labels = set()
     for m in chosen:   # 2-4 word label + emoji per moment (your own label from the picker wins)
         if not m.get("label"):
-            pool = MOODS[m["mood"]][4]
-            if re.search(CROWD_RE, (m.get("text") or "").lower()):
-                pool = ["Crowd Swarm", "Fans Go Crazy", "Mobbed By Fans", "Chased By Crowd"] + pool
-            ideas = [x for x in pool if x not in used_labels] or pool
-            m["label"] = ideas[0]
+            m["label"] = moment_label(m, used_labels)
         used_labels.add(m["label"])
     if fmt == "top5":
         title = f"Ranking {who1}'s Craziest {place + ' ' if place else ''}Moments 😭🔥"
@@ -2040,6 +2067,7 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
                            + f"\n{who1.upper() if len(whos) == 1 else 'STREAMER'} MOMENTS", intro, "intro"))
     # sound stings at the end of each moment (built-in meme-style, or your own folder - one per moment)
     sting_files, custom_stings, transitions = [], False, True
+    used_stings, used_stickers = set(), set()
     import beats as _bt
     whoosh_f = _bt.make_sting("whoosh", workdir / "fx_whoosh").resolve()
     if stings and stings != "off":
@@ -2065,15 +2093,21 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
         if sting_files and custom_stings:
             st_f = sting_files[i % len(sting_files)]                       # your own sounds, one per moment
         elif sting_files:
-            prev = getattr(build_compilation, "_prev_sting", None)
-            opts = [k_ for k_ in MOODS[mood][0] if k_ != prev] or MOODS[mood][0]   # never the same twice in a row
+            # every moment gets a DIFFERENT sting: first the ones that fit its mood, then any unused one
+            all_k = [f_.stem.replace("sting_", "") for f_ in sting_files]
+            opts = [k_ for k_ in MOODS[mood][0] if k_ not in used_stings] or \
+                [k_ for k_ in all_k if k_ not in used_stings] or MOODS[mood][0]
+            used_stings.add(opts[0])
             st_f = next((f_ for f_ in sting_files if f_.stem == f"sting_{opts[0]}"), sting_files[0])
-            build_compilation._prev_sting = opts[0]
         else:
             st_f = None
         st_d = probe(str(st_f))["duration"] if st_f else 0.0
         at_sting = max(0.0, m["dur"] - st_d - 0.1)
         sticker, scol = MOODS[mood][1], MOODS[mood][2]
+        if sticker in used_stickers:   # never the same sticker twice in one Short
+            sticker, scol = next(((e, c_) for e, c_ in STICKER_POOL if e not in used_stickers), (sticker, scol))
+        used_stickers.add(sticker)
+        m["sticker"] = sticker
         if st_f:
             ev.append(f"Dialogue: 2,{ass_time(at_sting)},{ass_time(m['dur'])},Sticker,,0,0,0,,"
                       f"{{\\c{scol}\\fscx40\\fscy40\\t(0,150,\\fscx120\\fscy120)\\t(150,260,"
@@ -2133,7 +2167,7 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
                 log(f"  WARNING: narrator line {i + 1} does not seem to be audible in the output - please report this")
         if st_f:
             log(f"  moment {i + 1} ({mood}, \"{m['label']}\"): sting '{Path(st_f).stem.replace('sting_', '')}' "
-                f"+ {MOODS[mood][1]} at the end")
+                f"+ {sticker} at the end")
         pieces.append(seg)
     if narrator:
         last = chosen[-1]["file"]
@@ -2167,7 +2201,7 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
            f"{ass_clean(h1.strip())}\\N{{\\c&H0000E5FF&}}{ass_clean(h2.strip())}"]
     if fmt == "top5" and ranking_list:
         def lab(m):
-            return ass_clean(m["label"][:22]) + " " + MOODS[m["mood"]][1]
+            return ass_clean(m["label"][:22]) + " " + m.get("sticker", MOODS[m["mood"]][1])
         for j in range(n_m):   # while moment j plays: revealed slots show their label, the rest stay empty
             a_, b_ = starts[first_seg + j], starts[first_seg + j] + durs_p[first_seg + j]
             rows = []
@@ -2277,16 +2311,20 @@ def finals_from_compilation(comp: Path, platforms: list, outdir: Path, workdir: 
         name, limit = PLATFORMS[key]
         if d <= limit:
             dst = outdir / f"FINAL_{name}.mp4"
-            shutil.copyfile(comp, dst)
+            tmp = dst.with_name(dst.stem + ".writing.mp4")
+            shutil.copyfile(comp, tmp)
+            os.replace(tmp, dst)          # appears only when fully written
             finals.append(dst)
             continue
         parts = int(-(-d // limit))
         step = d / parts
         for k in range(parts):
             dst = outdir / f"FINAL_{name}_part{k + 1}.mp4"
+            tmp = dst.with_name(dst.stem + ".writing.mp4")
             run([FFMPEG, "-y", "-v", "error", "-ss", f"{k * step:.3f}", "-t", f"{step:.3f}", "-i", str(comp),
                  "-c:v", "libx264", "-crf", "20", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(dst)])
+                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(tmp)])
+            os.replace(tmp, dst)
             finals.append(dst)
     return finals
 
@@ -2419,6 +2457,14 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
                 break
             c.start += 1.0
         c.words = [w for w in c.words if w[0] >= c.start - 0.05]
+    if args.compile:   # every compilation moment is 15-25 s: if it got short, extend backwards before the peak
+        for c in final:
+            want = 15.0
+            if c.end - c.start < want:
+                c.start = max(0.0, c.end - want)
+                if c.end - c.start < want:
+                    c.end = min(dur, c.start + want)
+                log(f"  moment at {fmt_time(offset + c.peak).split('.')[0]} extended to {c.end - c.start:.0f}s")
     if args.order == "time":
         final.sort(key=lambda c: c.start)
 

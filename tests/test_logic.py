@@ -101,6 +101,20 @@ def test_log_survives_non_utf8_console():
     assert b"sting" in raw.getvalue()
 
 
+def test_labels_match_content():
+    def lab(text, score=2.0):
+        m = {"text": text, "hits": [], "score": score}
+        m["mood"] = c.moment_mood(m)
+        return c.moment_label(m, set())
+    assert lab("this is crazy look at all these fans") in ("Crowd Swarm", "Fans Go Crazy", "Mobbed By Fans",
+                                                            "Chased By Crowd")
+    assert lab("how much is it I want to ride it") in ("Haggle King", "Best Deal Ever", "Price Shock",
+                                                       "Bargain Master")
+    assert lab("oh my god this is crazy") != "Close Call"           # no danger -> never Close Call
+    assert lab("this is crazy") != "Close Call"
+    assert lab("watch out I almost fell bro") in ("Close Call", "Almost Died", "Pure Panic")
+
+
 def test_censor():
     assert c.censor("WHAT THE FUCK") == "WHAT THE F**K"
     assert c.censor("assassin class") == "assassin class"
