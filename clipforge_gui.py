@@ -165,6 +165,13 @@ class App(tk.Tk):
         ttk.Button(f, text="Save sound preview (all built-in sounds, names on screen)",
                    command=self.sfx_preview).grid(row=row, column=1, sticky="w", pady=3)
         row += 1
+        ttk.Button(f, text="Make sound pack from a YouTube video with chapters", command=self.sound_pack).grid(
+            row=row, column=1, sticky="w", pady=3)
+        row += 1
+        ttk.Label(f, foreground="#a05000", text="Sound packs: check the video's terms (many say 'personal use only'); "
+                  "meme sounds in posted Shorts can get copyright claims or muted audio.", wraplength=560).grid(
+            row=row, column=1, columnspan=2, sticky="w")
+        row += 1
         self.ranking = tk.BooleanVar(value=True)
         ttk.Checkbutton(f, text="Ranking list on screen (5. ... 1. fills in as each moment plays)",
                         variable=self.ranking).grid(row=row, column=1, sticky="w")
@@ -330,6 +337,22 @@ class App(tk.Tk):
         argv = ["--voice-sample", "-o", out, "--narrator-voice", self.vars["narrator_voice"].get()]
         threading.Thread(target=self.worker, args=(argv, out), daemon=True).start()
 
+    def sound_pack(self):
+        from tkinter import simpledialog
+        url = simpledialog.askstring("Sound pack", "YouTube link of a sound effects video WITH chapters:", parent=self)
+        if not url:
+            return
+        out = self.vars["out"].get().strip()
+        cands = [Path(out) / "sounds", Path(out).parent / "sounds"]   # reuse an existing sounds folder
+        folder = str(next((c for c in cands if c.is_dir()), cands[1]))
+        self.pack_folder = folder
+        self.btn.config(state="disabled")
+        self.log.delete("1.0", "end")
+        self.last_find = False
+        argv = ["--sound-pack", url.strip(), "--sound-dir", folder, "-o", out,
+                "--whisper-model", self.vars["whisper_model"].get()]
+        threading.Thread(target=self.worker, args=(argv, folder), daemon=True).start()
+
     def sfx_preview(self):
         out = self.vars["out"].get().strip()
         self.btn.config(state="disabled")
@@ -424,6 +447,12 @@ class App(tk.Tk):
 
     def done(self, code, out):
         self.btn.config(state="normal")
+        if code == 0 and getattr(self, "pack_folder", None):
+            self.vars["stings"].set(self.pack_folder)
+            messagebox.showinfo("ClipForge", f"Sound pack saved in:\n{self.pack_folder}\n\nIt is now selected for "
+                                "'Sound at the end of each moment'.")
+            self.pack_folder = None
+            return
         if code == 0 and getattr(self, "last_find", False):
             self.open_picker(out)
             return

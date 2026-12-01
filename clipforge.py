@@ -679,6 +679,139 @@ def chat_rate(src: str, meta: dict, workdir: Path, n_hops: int, offset: float = 
         return None
 
 
+CHAT_TIMES: dict = {}
+
+
+def chat_times(src: str, meta: dict, workdir: Path):
+    """All chat-replay message times (seconds) of a link, downloaded once per run and reused for every moment."""
+    if src in CHAT_TIMES:
+        return CHAT_TIMES[src]
+    times = None
+    subs = {**(meta.get("subtitles") or {}), **(meta.get("automatic_captions") or {})}
+    key = next((k for k in ("live_chat", "rechat") if k in subs), None)
+    if key:
+        try:
+            import yt_dlp
+            cdir = Path(tempfile.mkdtemp(prefix="chat_", dir=workdir))
+            log("  downloading the chat replay (once for this link) ...")
+            with yt_dlp.YoutubeDL({"skip_download": True, "writesubtitles": True, "subtitleslangs": [key],
+                                   "quiet": True, "outtmpl": str(cdir / "chat.%(ext)s")}) as ydl:
+                ydl.download([src])
+            f = next((x for x in cdir.glob("chat*") if x.is_file()), None)
+            if f:
+                _, times = parse_chat_file(f, 1, 0.0)
+                log(f"  chat replay: {len(times)} messages")
+            shutil.rmtree(cdir, ignore_errors=True)
+        except Exception as e:
+            log(f"  (chat replay not available: {type(e).__name__})")
+    CHAT_TIMES[src] = times if times and len(times) >= 50 else None
+    return CHAT_TIMES[src]
+
+
+def chat_curve(times, offset: float, n_hops: int) -> np.ndarray | None:
+    """Messages per HOP inside a downloaded section (shifted 4 s earlier: chat reacts after the moment)."""
+    if not times:
+        return None
+    rate = np.zeros(n_hops, dtype=np.float32)
+    for t in times:
+        i = int((t - offset - 4.0) / HOP)
+        if 0 <= i < n_hops:
+            rate[i] += 1
+    return rate if rate.sum() >= 10 else None
+
+
+def chat_boost(rate: np.ndarray) -> np.ndarray:
+    """Chat spikes as a 0-5 score (biggest signal for WHERE in a hot section the moment is)."""
+    sm = smooth(rate, 2.0)
+    return np.clip((sm - np.median(sm)) / (sm.std() + 1e-6), 0, 5)
+
+
+def peak_signals(c, loud, scenes, chat, offset: float) -> str:
+    """Human-readable reasons for the chosen peak (logged in clip_XX.txt / moments.txt)."""
+    i = min(len(loud) - 1, max(0, int(c.peak / HOP)))
+    w = int(2.0 / HOP)
+    parts = [f"peak {fmt_time(offset + c.peak).split('.')[0]}"]
+    if chat is not None:
+        here = float(chat[max(0, i - w):i + w].sum()) / 4.0
+        avg = float(chat.sum()) / max(1.0, len(chat) * HOP)
+        parts.append(f"chat {here:.1f} msg/s (section avg {avg:.1f})")
+    lo = loud[max(0, i - w):i + w]
+    parts.append(f"loudness {float(lo.max()):.0f} dB (section median {float(np.median(loud)):.0f})")
+    if scenes is not None and len(scenes):
+        sc = scenes[max(0, i - w):min(len(scenes), i + w)]
+        if len(sc):
+            parts.append(f"scene change {float(sc.max()):.2f}")
+    if c.hype_hits:
+        parts.append("words: " + ", ".join(c.hype_hits[:5]))
+    return "; ".join(parts)
+
+
+def section_strip(src: str, dur: float, offset: float, c, score, chat, out: Path, workdir: Path, n: int = 12):
+    """Find-only preview: 12 frames spread over the WHOLE hot section with timestamps, the peak frame outlined
+    in red, frames inside the planned cut marked green, and a per-second excitement (+chat) chart underneath."""
+    try:
+        import cv2
+    except ImportError:
+        cv2 = None
+    ts = list(np.linspace(0.5, max(0.6, dur - 0.5), n))
+    k = int(np.argmin([abs(t - c.peak) for t in ts]))
+    ts[k] = c.peak
+    if cv2 is None:
+        run([FFMPEG, "-y", "-v", "error", "-i", src, "-vf",
+             f"fps={n}/{max(1.0, dur):.2f},scale=256:-2,tile=4x3", "-frames:v", "1", "-q:v", "3", str(out)])
+        return
+    W, tiles = 320, []
+    for j, t in enumerate(ts):
+        fp = workdir / f"strip_{j}.jpg"
+        run([FFMPEG, "-y", "-v", "error", "-ss", f"{t:.2f}", "-i", src, "-frames:v", "1",
+             "-vf", f"scale={W}:-2", "-q:v", "3", str(fp)])
+        im = cv2.imread(str(fp)) if fp.exists() else None
+        fp.unlink(missing_ok=True)
+        if im is None:
+            im = np.zeros((180, W, 3), np.uint8)
+        im = cv2.resize(im, (W, int(W * 9 / 16)))
+        h = im.shape[0]
+        if c.start <= t <= c.end:
+            cv2.rectangle(im, (0, 0), (W - 1, 7), (60, 200, 60), -1)
+        label = fmt_time(offset + t).split(".")[0] + ("  PEAK" if j == k else "")
+        cv2.rectangle(im, (0, h - 26), (W, h), (0, 0, 0), -1)
+        cv2.putText(im, label, (6, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+        if j == k:
+            cv2.rectangle(im, (0, 0), (W - 1, h - 1), (0, 0, 255), 6)
+        tiles.append(im)
+    rows = [np.hstack(tiles[r * 4:(r + 1) * 4]) for r in range(len(tiles) // 4)]
+    grid = np.vstack(rows)
+    # chart: excitement per second (white), chat (orange), planned cut (green), peak (red)
+    CW, CH = grid.shape[1], 220
+    ch = np.full((CH, CW, 3), 24, np.uint8)
+    per_s = max(1, int(1.0 / HOP))
+
+    def line(v, color):
+        v = np.asarray(v, float)
+        v = v[:len(v) // per_s * per_s].reshape(-1, per_s).mean(1) if len(v) >= per_s else v
+        if len(v) < 2 or v.max() - v.min() < 1e-9:
+            return
+        y = (v - v.min()) / (v.max() - v.min())
+        x = np.linspace(10, CW - 10, len(v))
+        pts = np.stack([x, CH - 30 - y * (CH - 60)], 1).astype(np.int32)
+        cv2.polylines(ch, [pts], False, color, 2, cv2.LINE_AA)
+
+    def xs(t):
+        return int(10 + (CW - 20) * t / max(1.0, dur))
+    cv2.rectangle(ch, (xs(c.start), 20), (xs(c.end), CH - 25), (40, 90, 40), -1)
+    line(score, (235, 235, 235))
+    if chat is not None:
+        line(smooth(chat, 1.0), (0, 160, 255))
+    cv2.line(ch, (xs(c.peak), 15), (xs(c.peak), CH - 20), (0, 0, 255), 2)
+    for frac in (0, 0.25, 0.5, 0.75, 1.0):
+        cv2.putText(ch, fmt_time(offset + frac * dur).split(".")[0], (min(CW - 72, max(2, xs(frac * dur) - 30)), CH - 6),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
+    cv2.putText(ch, "excitement per second" + (" / orange = chat" if chat is not None else "") +
+                " / green = planned cut / red = peak", (10, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (220, 220, 220), 1,
+                cv2.LINE_AA)
+    cv2.imwrite(str(out), np.vstack([grid, ch]), [cv2.IMWRITE_JPEG_QUALITY, 85])
+
+
 def marathon_windows(meta: dict, args, src: str):
     """Very long VODs (6 h+): the Most replayed graph's segments are 4-15 min wide - too coarse to cut from,
     but good for choosing WHERE to listen. Scan the top graph segments + comment hotspots instead of all 24 h."""
@@ -1061,6 +1194,11 @@ class Clip:
     motion: float | None = None
     cold_open: bool = False
     sig: object = None
+    all_words: list = field(default_factory=list)
+    all_segs: list = field(default_factory=list)
+    payoff: float | None = None
+    cut_why: str = ""
+    peak_why: str = ""
 
     @property
     def dur(self):
@@ -1148,8 +1286,9 @@ def hype_score(text: str):
 
 
 def enrich_with_transcript(clip: Clip, tr: Transcriber, src, duration, min_len, max_len, workdir):
-    pad = 4.0
+    pad = 12.0 if COMPILE_STYLE["on"] else 4.0   # compilations need the setup line before the moment
     words, segs = tr.transcribe(src, max(0, clip.start - pad), min(duration, clip.end + pad), workdir)
+    clip.all_words, clip.all_segs = words, segs
     # snap cut points to sentence boundaries so nobody is cut off mid-word
     starts = [s for s, _, _ in segs if clip.start - 3 <= s <= clip.start + 1.5 and s < clip.peak]
     ends = [e for _, e, _ in segs if clip.end - 2 <= e <= clip.end + 3 and e > clip.peak]
@@ -1919,14 +2058,26 @@ VOICE_HITS = {   # meme voice hits made with the natural (edge-tts) voices + pit
     "v_ooh": ("ooooooh!", ["en-US-GuyNeural", "en-US-AndrewNeural", "en-US-AriaNeural", "en-US-JennyNeural"], 1.0),
     "v_aww": ("awwww.", ["en-US-AriaNeural", "en-US-JennyNeural", "en-US-GuyNeural"], 1.0),
 }
-SFX_KEYWORDS = {   # your own sound folder: filename words that fit each mood
-    "shock": ["skull", "boom", "vine", "oh no", "ohno", "dun", "scary", "shock", "omg"],
-    "funny": ["bruh", "laugh", "trombone", "boing", "fail", "haha", "lol", "clown"],
-    "hype": ["horn", "airhorn", "hype", "crowd", "ooh", "wow", "fire", "bass", "drop"],
-    "awkward": ["cricket", "scratch", "awkward", "silence", "huh"],
-    "deal": ["cash", "money", "ching", "coin", "register", "scratch"],
-    "wholesome": ["aww", "love", "chime", "heart", "cute"],
+SFX_KEYWORDS = {   # your own sound folder: filename words that fit each mood (unknown names = any mood)
+    "shock": ["gta 5 wasted", "wasted", "no god please no", "inception", "dramatic sound", "explosion",
+              "windows error", "distorted", "vine boom", "vine", "boom", "no way", "skull", "metal pipe", "pipe",
+              "oh no", "dun", "scary", "omg", "shock"],
+    "funny": ["goat scream", "fart", "titanic", "rubber duck", "cartoon running", "taco bell", "crowd laughing",
+              "bruh", "spongebob", "sponge", "trombone", "fahh", "fah", "laugh", "boing", "fail", "haha", "lol",
+              "clown"],
+    "hype": ["ninja", "easy", "shots fired", "fbi open up", "falcon punch", "mario kart", "pretty good",
+             "just do it", "drum roll", "air horn", "airhorn", "horn", "technologia", "crowd", "lets go", "let s go",
+             "hype", "wow", "fire", "drop", "ooh"],
+    "awkward": ["crickets", "moments later", "hours later", "who are you", "what happened", "cricket", "uwu",
+                "record scratch", "scratch", "huh", "awkward", "silence"],
+    "deal": ["cash", "money", "ching", "coin", "register"],
+    "wholesome": ["heavenly", "dolphins", "aww", "love", "chime", "heart", "cute"],
 }
+
+
+def _sound_name(f) -> str:
+    """'Metal_Pipe-FINAL (1).mp3' -> 'metal pipe final 1' (for keyword matching)."""
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", Path(f).stem.lower()).split())
 
 
 def make_voice_hits(workdir: Path) -> dict:
@@ -1961,6 +2112,60 @@ def sound_library(workdir: Path) -> dict:
            ("skull", "boom", "dun", "horn", "scratch", "trombone", "boing", "crickets", "cash", "chime")}
     lib.update(make_voice_hits(workdir))
     return lib
+
+
+def make_sound_pack(url: str, folder: Path, workdir: Path, tr=None, max_len: float = 3.0) -> list[Path]:
+    """Video with chapters (e.g. a meme sound effects pack) -> one levelled mp3 per chapter in `folder`.
+    Audio only, silence trimmed, max ~3 s each, spoken chapter-title intro removed when Whisper hears it."""
+    meta = fetch_meta(url)
+    chapters = meta.get("chapters") or []
+    if not chapters:
+        sys.exit("That video has no chapters - ClipForge needs chapters to know where each sound starts.")
+    log(f"Sound pack: '{meta.get('title', '')}' - {len(chapters)} chapters. Downloading audio only ...")
+    log("  Note: check the video's description for the creator's terms (many packs are 'personal use only'), "
+        "and meme sounds in posted Shorts can get copyright claims.")
+    audio = _download_audio(url, 0.0, float(meta.get("duration") or 0) or 1e9, workdir, "pack_audio")
+    if not audio:
+        sys.exit("Sound pack: audio download failed.")
+    folder.mkdir(parents=True, exist_ok=True)
+    made = []
+    for i, ch in enumerate(chapters, 1):
+        title = str(ch.get("title") or f"sound {i}").strip()
+        a, b = float(ch.get("start_time") or 0), float(ch.get("end_time") or 0)
+        if b <= a:
+            continue
+        name = re.sub(r"[^\w' ,.-]+", " ", title)          # Windows: no ? : / \\ * " < > |
+        name = re.sub(r"\s+", " ", name).strip(" .")[:60] or f"sound {i}"
+        cut_start = a
+        if tr is not None:   # a voice saying the chapter title first? skip past it
+            try:
+                words, _ = tr.transcribe(str(audio), a, min(b, a + 3.5), workdir)
+                said, tw = [], set(re.findall(r"[a-z0-9]+", title.lower()))
+                for ws, we, w in words:
+                    said.append(re.sub(r"[^a-z0-9]", "", w.lower()))
+                    if tw and len(tw & set(said)) >= max(1, int(len(tw) * 0.6)):
+                        cut_start = we + 0.05
+                        break
+            except Exception:
+                pass
+        raw = workdir / f"pack_{i}.wav"
+        run([FFMPEG, "-y", "-v", "error", "-ss", f"{cut_start:.3f}", "-to", f"{b:.3f}", "-i", str(audio),
+             "-af", "silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.02,"
+                    "areverse,silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.05,areverse",
+             str(raw)])
+        if not raw.exists() or probe(str(raw))["duration"] < 0.15:
+            continue
+        d = min(max_len, probe(str(raw))["duration"])
+        dst = folder / f"{name}.mp3"
+        run([FFMPEG, "-y", "-v", "error", "-i", str(raw), "-t", f"{d:.2f}", "-af",
+             f"loudnorm=I=-11:TP=-1.5:LRA=11,aresample=48000,afade=t=in:d=0.01,"
+             f"afade=t=out:st={max(0.0, d - 0.12):.2f}:d=0.12", "-c:a", "libmp3lame", "-q:a", "3", str(dst)])
+        made.append(dst)
+        log(f"  {i:2d}/{len(chapters)} {name}.mp3 ({d:.1f}s)")
+        raw.unlink(missing_ok=True)
+    Path(audio).unlink(missing_ok=True)
+    log(f"Sound pack ready: {len(made)} sounds in {folder}")
+    return made
 
 
 def build_sfx_preview(outdir: Path, workdir: Path, font: str) -> Path:
@@ -2180,8 +2385,10 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
         """Best match for the mood that hasn't been used in this Short yet, else any unused sound."""
         if custom_stings:
             def score(f_):
-                n_ = f_.stem.lower()
-                return sum(1 for w in SFX_KEYWORDS.get(mood, []) if w in n_)
+                n_ = _sound_name(f_)
+                hit = sum(2 for w in SFX_KEYWORDS.get(mood, []) if w in n_)
+                other = any(w in n_ for k_, ws in SFX_KEYWORDS.items() if k_ != mood for w in ws)
+                return hit if hit else (0 if not other else -1)   # fits > unknown name (any) > other mood
             pool = sorted((f_ for f_ in sting_files if f_ not in used_stings), key=score, reverse=True) or sting_files
             used_stings.add(pool[0])
             return pool[0]
@@ -2203,6 +2410,8 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
         st_f = pick_sting(mood) if sting_files else None
         st_d = probe(str(st_f))["duration"] if st_f else 0.0
         at_sting = max(0.0, m["dur"] - min(st_d, 1.6) - 0.1)
+        if m.get("payoff_rel"):                       # the sting comes AFTER the payoff, never on top of it
+            at_sting = min(max(0.0, m["payoff_rel"]), max(0.0, m["dur"] - 0.4))
         sticker, scol = MOODS[mood][1], MOODS[mood][2]
         if sticker in used_stickers:   # never the same sticker twice in one Short
             sticker, scol = next(((e, c_) for e, c_ in STICKER_POOL if e not in used_stickers), (sticker, scol))
@@ -2232,7 +2441,9 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
             ms = int(at * 1000)
             duck.append((at, m["dur"], 0.5))          # stream ~6 dB down under the sting
             cmd += ["-i", str(Path(st_f).resolve())]
-            af.append(f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.0,"
+            norm_ = ("loudnorm=I=-11:TP=-1.5:LRA=11,aresample=48000,afade=t=in:d=0.01,"
+                     if custom_stings else "")      # your files: ~-10 dB loudness, 10 ms fade-in
+            af.append(f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo,{norm_}volume=1.0,"
                       f"afade=t=out:st={max(0.0, m['dur'] - at - 0.15):.2f}:d=0.15,"
                       f"adelay={ms}|{ms},apad=whole_dur={m['dur']:.2f}[st]")
             mix.append("[st]")
@@ -2284,8 +2495,10 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
             ok = k > 100 and float(np.sqrt(np.mean((y[:k] - x[:k] * 0.1) ** 2))) > 0.3 * float(np.sqrt(np.mean(vo ** 2)) + 1e-6)
             if not ok:
                 log(f"  WARNING: narrator line {i + 1} does not seem to be audible in the output - please report this")
+        m["sound"] = (Path(st_f).name if custom_stings else
+                      Path(st_f).stem.replace("sting_", "").replace("v_", "voice: ")) if st_f else ""
         if st_f:
-            log(f"  moment {i + 1} ({mood}, \"{m['label']}\"): sting '{Path(st_f).stem.replace('sting_', '').replace('v_', 'voice ')}' "
+            log(f"  moment {i + 1} ({mood}, \"{m['label']}\"): sound '{m['sound']}' "
                 f"+ {sticker} at the end")
         pieces.append(seg)
     if narrator:
@@ -2363,6 +2576,12 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
     if narrator:
         body += ["NARRATION:", f"intro: {intro}"] + [f"#{len(chosen) - i if fmt == 'top5' else i + 1}: {l}"
                                                     for i, l in enumerate(lines)] + [f"outro: {outro}", ""]
+    if any(m.get("sound") for m in chosen):
+        body += ["CUTS:"] + [f"#{len(chosen) - i if fmt == 'top5' else i + 1}: {m.get('cut_why') or '-'}"
+                             for i, m in enumerate(chosen)] + [""]
+        body += ["SOUNDS (end of each moment):"] + [
+            f"#{len(chosen) - i if fmt == 'top5' else i + 1} {m.get('label', '')}: {m.get('sound') or '-'}"
+            for i, m in enumerate(chosen)] + [""]
     body += ["CREDITS:"] + [f"🎥 {m['who'] or 'source'}: {m.get('link') or ''}".rstrip(": ") for m in chosen]
     out.with_suffix(".txt").write_text("\n".join(body) + "\n", encoding="utf-8-sig")
     log(f"  compilation ({fmt}{', narrated' if narrator else ''}): {len(chosen)} moments, {total:.0f}s "
@@ -2411,6 +2630,10 @@ def write_post_kit(out: Path, title: str, c, offset: float, src: str, meta: dict
         body += ["", "CREDIT:", f"🎥 {who} on {site}" if site else f"🎥 {who}"]
     if link:
         body += [f"Full stream/video: {link}"]
+    if getattr(c, "peak_why", ""):
+        body += ["", f"PEAK: {c.peak_why}"]
+    if getattr(c, "cut_why", ""):
+        body += ([] if getattr(c, "peak_why", "") else [""]) + [f"CUT: {c.cut_why}"]
     out.with_suffix(".txt").write_text("\n".join(body) + "\n", encoding="utf-8-sig")
 
 
@@ -2472,6 +2695,53 @@ def build_finals(clips_out: list[Path], durs: list[float], platforms: list[str],
     return finals
 
 
+def story_cut(c, sl, calm, end_t, dur, min_len=15.0, max_len=35.0, sting_room=1.6):
+    """Cut a moment with its context: start at the start of the sentence that sets it up (never mid-word),
+    end after the reaction at a natural pause (>= 0.3 s gap or quiet audio), then leave room for the meme sting
+    AFTER the payoff. 15-35 s; the reasons are kept in c.cut_why."""
+    segs = sorted(getattr(c, "all_segs", []) or [], key=lambda x: x[0])
+    words = sorted(getattr(c, "all_words", []) or [], key=lambda x: x[0])
+    # --- start: sentence that leads into the peak (+ the line before it if the lead-in is short)
+    lead = [g for g in segs if g[0] <= c.peak - 1.0 and g[0] >= c.peak - 20.0]
+    if lead:
+        st = lead[-1][0]
+        why_s = f"sentence start {fmt_time(st)}"
+        if c.peak - st < 4.0 and len(lead) >= 2:          # too little setup -> include the line before
+            st = lead[-2][0]
+            why_s = f"setup line start {fmt_time(st)}"
+        start = max(0.0, st - 0.15)
+    else:
+        start = c.peak - 4.0
+        for j in range(int((c.peak - 3.0) / HOP), max(0, int((c.peak - 12.0) / HOP)), -1):
+            if 0 <= j < len(sl) and sl[j] < calm:         # no transcript: start at the last pause before it
+                start = j * HOP
+                break
+        start = max(0.0, start)
+        why_s = f"pause before the moment {fmt_time(start)}"
+    # --- payoff end: after the reaction, at a word gap >= 0.3 s (or quiet audio), never mid-word
+    payoff, why_e = None, ""
+    after = [w for w in words if w[0] >= c.peak + 1.5]
+    for a_, b_ in zip(after, after[1:]):
+        if b_[0] - a_[1] >= 0.3:
+            i_ = int((a_[1] + 0.2) / HOP)
+            if i_ >= len(sl) or sl[min(len(sl) - 1, i_)] < calm + 6:
+                payoff, why_e = a_[1] + 0.1, f"pause after the reaction {fmt_time(a_[1])}"
+                break
+    if payoff is None:
+        payoff = max(end_t - 1.5, c.peak + 3.0)
+        why_e = f"audio calmed down {fmt_time(payoff)}"
+    payoff = min(payoff, start + max_len - sting_room, dur)
+    end = min(dur, payoff + sting_room)
+    if end - start < min_len:                             # more setup rather than cutting the payoff short
+        earlier = [g[0] for g in segs if g[0] < start - 0.2 and g[0] >= end - max_len]
+        start = max(0.0, max([x for x in earlier if end - x >= min_len] or [end - min_len]) - 0.15)
+        why_s += " (extended back for context)"
+        if end - start < min_len:
+            end = min(dur, start + min_len)
+    c.start, c.end, c.payoff = start, end, payoff
+    c.cut_why = f"start = {why_s}; end = {why_e} + {sting_room:.1f}s for the sting"
+
+
 def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, center, first_idx, shift=8.0,
                 bias_w=3.0, bias_sig=20.0):
     src, offset = fetch_input(src_in, workdir, start_s, end_s, args.quality)
@@ -2500,6 +2770,17 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
         bands_here = None
     scenes = analyze_scenes(src, len(loud), args.fast)
     score, silent = excitement_curve(loud, bright, scenes, boom)
+    chat = None
+    if center is not None and re.match(r"^https?://", src_in):
+        # inside a hot section (Most replayed bar / rough time): chat spikes say WHICH second viewers reacted to
+        try:
+            chat = chat_curve(chat_times(src_in, fetch_meta(src_in), workdir), offset, len(score))
+        except Exception:
+            chat = None
+        if chat is not None:
+            score = score + 0.6 * chat_boost(chat)
+            log(f"  chat in this section: {int(chat.sum())} messages, busiest at "
+                f"{fmt_time(offset + float(np.argmax(smooth(chat, 2.0))) * HOP).split('.')[0]}")
     if center is not None:
         # trust the timestamp: strongly prefer the action right around it
         t = np.arange(len(score)) * HOP
@@ -2530,6 +2811,9 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
             final.append(c)
         if len(final) >= n:
             break
+    for c in final:
+        c.peak_why = peak_signals(c, loud, scenes, chat, offset)
+        log(f"  {c.peak_why}")
     if not args.fixed_length:
         sl = smooth(loud, 0.7)
         calm = float(np.percentile(sl, 40)) + 3.0
@@ -2544,13 +2828,11 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
                 i += 1
             if end_t is None:
                 end_t = c.end
-            if args.compile:   # compilation moment: short lead-in, centred on the peak, your clip length
-                L = args.length
-                c.start = max(0.0, c.peak - min(4.0, 0.25 * L))   # a couple of seconds before the peak
-                # end once the reaction dies down (no filler), but keep the moment between 15 s and your length
-                c.end = min(max(end_t, c.peak + 4.0), c.start + L, dur)
-                if c.end - c.start < 15.0:
-                    c.end = min(dur, c.start + 15.0)
+            if args.compile:   # compilation moment: SETUP -> PEAK -> PAYOFF, cut on sentence / pause boundaries
+                story_cut(c, sl, calm, end_t, dur)
+                if c.all_words:   # captions cover the whole (wider) cut
+                    c.words = [w for w in c.all_words if w[0] >= c.start - 0.05 and w[1] <= c.end + 0.05]
+                    c.segments = [g for g in c.all_segs if g[1] > c.start and g[0] < c.end]
             else:
                 c.start = max(c.start, c.peak - 10.0)          # short build-up, get to the point
                 c.end = min(max(end_t, c.peak + 3.0), c.start + 35.0, dur)
@@ -2563,7 +2845,7 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
     for c in final:
         # cold open: if the moment itself isn't visually strong, skip the flash-forward gimmick and
         # start 4 s before it so the first seconds are already the action
-        if args.flash and c.motion is not None and c.motion < 6.0:
+        if args.flash and not args.compile and c.motion is not None and c.motion < 6.0:
             c.cold_open = True
             c.start = max(c.start, c.peak - 4.0)
     ranked = list(final)
@@ -2572,7 +2854,8 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
             if c.peak - c.start < 4:
                 break
             st = gameplay_stats(src, c.start, 1.0)
-            if not st or (st["black"] < 0.5 and st["still"] < 0.6):
+            # compilations keep the setup sentence: only skip a truly black / loading opening there
+            if not st or (st["black"] < 0.5 and (args.compile or st["still"] < 0.6)):
                 break
             c.start += 1.0
         c.words = [w for w in c.words if w[0] >= c.start - 0.05]
@@ -2594,16 +2877,23 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
             abs_t = offset + c.peak          # the moment itself (not the clip start) - re-runs lock onto it
             hms = fmt_time(abs_t).split(".")[0]
             sheet = outdir / f"moment_{tag}_{hms.replace(':', '-')}.jpg"
-            run([FFMPEG, "-y", "-v", "error", "-ss", f"{c.start:.2f}", "-t", f"{max(1.0, c.end - c.start):.2f}",
-                 "-i", src, "-vf", f"fps=10/{max(1.0, c.end - c.start):.2f},scale=256:-2,tile=5x2",
-                 "-frames:v", "1", "-q:v", "3", str(sheet)])
+            try:
+                section_strip(src, dur, offset, c, score, chat, sheet, workdir)
+            except Exception as e:
+                log(f"  (section strip failed: {type(e).__name__}) - using a simple grid")
+                run([FFMPEG, "-y", "-v", "error", "-ss", f"{c.start:.2f}", "-t",
+                     f"{max(1.0, c.end - c.start):.2f}", "-i", src, "-vf",
+                     f"fps=10/{max(1.0, c.end - c.start):.2f},scale=256:-2,tile=5x2",
+                     "-frames:v", "1", "-q:v", "3", str(sheet)])
             quote = next((x for _, _, x in c.segments if 2 <= len(x.split()) <= 12), "")
             with open(outdir / "moments.txt", "a", encoding="utf-8-sig") as fh:
                 fh.write(f"{src_in} | {hms}     # {who}, score {c.score:.2f}, "
-                         f"{', '.join(c.hype_hits) or '-'} {quote[:60]}\n")
+                         f"{', '.join(c.hype_hits) or '-'} {quote[:60]}\n"
+                         f"      # section {fmt_time(offset).split('.')[0]}-{fmt_time(offset + dur).split('.')[0]}"
+                         f", {c.peak_why}\n")
             pj = outdir / "picks.json"
             picks = json.loads(pj.read_text(encoding="utf-8")) if pj.exists() else []
-            picks.append({"link": src_in, "time": hms, "who": who, "score": round(c.score, 3),
+            picks.append({"link": src_in, "time": hms, "who": who, "score": round(c.score, 3), "why": c.peak_why,
                           "sheet": sheet.name, "quote": quote[:80]})
             pj.write_text(json.dumps(picks, indent=1, ensure_ascii=False), encoding="utf-8")
             log(f"  moment {who} {hms}: {sheet.name}")
@@ -2691,6 +2981,10 @@ def main(argv=None):
                     help="compilation title header, two lines: 'TOP 5 CRAZIEST SPEED | MOMENTS IN ASIA' (default: automatic)")
     ap.add_argument("--no-ranking-list", dest="ranking_list", action="store_false",
                     help="top5: don't show the #5..#1 ranking list that fills in on screen")
+    ap.add_argument("--sound-pack", default=None, metavar="URL",
+                    help="make a sound folder from a YouTube video with chapters (one mp3 per chapter) and exit")
+    ap.add_argument("--sound-dir", default=None,
+                    help="where --sound-pack saves the sounds (default: a 'sounds' folder next to the output folder)")
     ap.add_argument("--sfx-preview", action="store_true",
                     help="save sfx_preview.mp4 (every built-in sound with its name on screen) in the output folder and exit")
     ap.add_argument("--voice-sample", action="store_true",
@@ -2778,6 +3072,19 @@ def main(argv=None):
 
     outdir = Path(args.out).resolve()
     outdir.mkdir(parents=True, exist_ok=True)
+    if args.sound_pack:
+        wd = Path(tempfile.mkdtemp(prefix="clipforge_pack_"))
+        try:
+            tr_ = None
+            try:
+                tr_ = Transcriber(args.whisper_model, args.language)
+            except Exception:
+                log("  (no Whisper - chapter-title voices can't be detected; sounds are still trimmed)")
+            dst_dir = Path(args.sound_dir) if args.sound_dir else outdir.parent / "sounds"
+            make_sound_pack(args.sound_pack, dst_dir.resolve(), wd, tr_)
+        finally:
+            shutil.rmtree(wd, ignore_errors=True)
+        return
     if args.sfx_preview:
         wd = Path(tempfile.mkdtemp(prefix="clipforge_sfx_"))
         try:
@@ -2873,7 +3180,8 @@ def main(argv=None):
                 w = max(total / 100.0, 10.0)   # YouTube splits the graph into ~100 parts
                 # the highlight can be anywhere inside a graph segment (~3 min on a 5 h stream):
                 # take the whole segment + margin and let hype x gameplay pick the best part inside it
-                b = a = min(120.0, max(args.length * 0.8 + 8, w / 2 + 12))
+                # whole bar + 30 s each side (capped at ~7 min) so the exact peak inside it can be found
+                b = a = min(210.0, max(args.length * 0.8 + 8, w / 2 + 30))
                 log("Viewers' best moments (Most replayed + comment timestamps): " +
                     ", ".join(f"{fmt_time(t).split('.')[0]} ({v:.0%})" for t, v in hm))
                 log(f"Downloading only ~{b + a:.0f}s of video around each of {len(hm)} moments")
@@ -2913,6 +3221,7 @@ def main(argv=None):
                                      "game": SOURCE_INFO["game"], "link": link,
                                      "hits": list(c.hype_hits), "text": c.text,
                                      "peak_rel": c.peak - c.start, "label": line_labels.pop(0) if line_labels else "",
+                                     "payoff_rel": (c.payoff - c.start) if c.payoff else None, "cut_why": c.cut_why,
                                      "title": (fetch_meta(src_in).get("title") if is_url else "") or ""})
                         try:
                             write_post_kit(out, title, c, offset, src_in,

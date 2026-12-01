@@ -56,9 +56,16 @@ Use **Only FIND moments first** to pick and order the moments yourself in the pi
 Long marathon streams (6 h+) are scanned in resumable chunks (`--chunk-min`, default 90): only one chunk of
 audio is on disk at a time, and a rerun continues where it stopped.
 
+## Sound pack from a YouTube video
+**Make sound pack from a YouTube video with chapters** (or `--sound-pack URL --sound-dir DIR`) downloads only the audio,
+makes one short (max 3 s), trimmed, loudness-levelled `<chapter title>.mp3` per chapter and selects that folder for
+"Sound at the end of each moment". Check the video's terms first (many packs are "personal use only"); meme sounds
+in posted Shorts can get copyright claims.
+
 ## Find first, then clip (recommended)
 1. Tick **Only FIND moments first** (or `--find-only`): ClipForge saves one preview picture per moment
-   (`moment_HH-MM-SS.jpg`, 10 frames each) plus `moments.txt`. Fast - nothing is rendered.
+   (`moment_HH-MM-SS.jpg`: 12 frames spread over the whole hot section with timestamps, the peak frame outlined
+   in red, and an excitement + chat chart underneath) plus `moments.txt` with the peak's signals. Nothing is rendered.
 2. Look at the pictures, put the timestamps you like into **Timestamps** (e.g. `0:34:46, 1:12:05`) and run again:
    only those clips are made. Automatic picking is good at finding candidates; your eye decides what is postable.
 
@@ -66,6 +73,10 @@ audio is on disk at a time, and a rerun continues where it stopped.
 1. **Your timestamps** (or a link with `?t=`), if you give any.
 2. **YouTube "Most replayed" + comment timestamps** ("12:10 bro crashed out"): where real viewers point (used automatically).
 3. Otherwise **Smart scan** (long videos) or a **full scan** (short videos), plus chat-replay spikes when the site has a chat replay.
+
+Inside a "Most replayed" bar (2-6 min wide on long streams) or around a rough typed time, ClipForge downloads the whole
+bar + 30 s each side and scores every half second by **chat messages per second** (chat replay, downloaded once per
+link), loudness jumps, scene changes and hype words. The chosen peak and its signal values go into `clip_XX.txt` (`PEAK:`).
 
 Each candidate is scored as **streamer hype x gameplay action**: crashouts (sustained yelling/laughing, dense swearing) and game events (explosions, crashes) count most; still maps/menus, black/loading screens and letterboxed cutscenes are ranked down.
 

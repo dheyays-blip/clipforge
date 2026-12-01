@@ -7,6 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import clipforge as c  # noqa: E402
+cf = c
 
 
 def test_heatmap_merges_neighbours_and_skips_start():
@@ -115,9 +116,68 @@ def test_labels_match_content():
     assert lab("watch out I almost fell bro") in ("Close Call", "Almost Died", "Pure Panic")
 
 
+def test_story_cut_keeps_setup_and_payoff():
+    import numpy as np
+    # haggling: setup line at 100.0 ("how much to ride it?"), peak at 104, laugh until 108.6, pause, more talk
+    segs = [(92.0, 95.5, "okay let's go over here"), (100.0, 102.5, "how much to ride it?"),
+            (103.0, 108.6, "no way that's crazy hahaha"), (110.0, 113.0, "anyway let's keep walking")]
+    words = [(100.0, 100.4, "how"), (100.4, 100.8, "much"), (100.8, 101.2, "to"), (101.2, 101.6, "ride"),
+             (101.6, 102.5, "it"), (103.0, 103.5, "no"), (103.5, 104.0, "way"), (104.2, 104.8, "that's"),
+             (104.8, 105.6, "crazy"), (105.7, 108.6, "hahaha"), (110.0, 110.5, "anyway")]
+    c_ = c.Clip(start=95, end=120, peak=104.0, score=2)
+    c_.all_segs, c_.all_words = segs, words
+    sl = np.full(int(130 / c.HOP), -10.0)
+    sl[int(108.7 / c.HOP):int(110 / c.HOP)] = -40.0     # quiet after the laugh
+    c.story_cut(c_, sl, -30.0, 112.0, 130.0)
+    assert c_.start <= 100.0, (c_.start, c_.cut_why)        # includes "how much to ride it?"
+    assert 108.6 <= c_.payoff <= 109.0, (c_.payoff, c_.cut_why)   # ends after the laugh, at the pause
+    assert 15.0 <= c_.end - c_.start <= 35.0 and "start =" in c_.cut_why
+
+
 def test_censor():
     assert c.censor("WHAT THE FUCK") == "WHAT THE F**K"
     assert c.censor("assassin class") == "assassin class"
+
+
+
+
+def test_chat_peak_inside_hot_section():
+    import numpy as np
+    rng = np.random.default_rng(1)
+    times = list(rng.uniform(0, 3000, 400)) + list(rng.normal(1150, 3, 300))
+    chat = cf.chat_curve(times, 1000.0, 400)          # section 1000-1200 s
+    b = cf.chat_boost(chat)
+    assert abs(np.argmax(b) * cf.HOP - 146) < 4      # chat burst at 1150 s, shifted 4 s earlier
+    assert cf.chat_curve([], 0.0, 10) is None
+    c = cf.Clip(start=130, end=160, peak=146, score=1.0, hype_hits=["no way"])
+    why = cf.peak_signals(c, np.full(400, -30, np.float32), None, chat, 1000.0)
+    assert why.startswith("peak 00:19:06") and "chat" in why and "no way" in why
+    print("chat peak ok:", why)
+
+
+def test_sound_pack_names(tmp_path=None):
+    import shutil
+    import tempfile
+    from pathlib import Path
+    d = Path(tempfile.mkdtemp())
+    src = d / "src.wav"
+    cf.run([cf.FFMPEG, "-y", "-v", "error", "-f", "lavfi", "-i", "sine=440:d=2", "-f", "lavfi", "-i",
+            "anullsrc=r=48000:cl=mono:d=1.5", "-f", "lavfi", "-i", "sine=880:d=6", "-filter_complex",
+            "[0][1][2]concat=n=3:v=0:a=1", str(src)])
+    fm, da = cf.fetch_meta, cf._download_audio
+    cf.fetch_meta = lambda u: {"title": "t", "duration": 9.5, "chapters": [
+        {"title": "GTA 5 WASTED", "start_time": 0, "end_time": 3.5},
+        {"title": "Who are you?: <1>", "start_time": 3.5, "end_time": 9.5}]}
+    cf._download_audio = lambda s, a, b, wd, name: Path(shutil.copy(src, wd / (name + ".wav")))
+    try:
+        made = cf.make_sound_pack("x", d / "sounds", d, None)
+    finally:
+        cf.fetch_meta, cf._download_audio = fm, da
+    names = sorted(m.name for m in made)
+    assert names == ["GTA 5 WASTED.mp3", "Who are you 1.mp3"], names
+    assert all(cf.probe(str(m))["duration"] <= 3.1 for m in made)
+    shutil.rmtree(d, ignore_errors=True)
+    print("sound pack ok:", names)
 
 
 if __name__ == "__main__":
