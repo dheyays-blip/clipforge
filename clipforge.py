@@ -102,8 +102,12 @@ SPONSOR_CHAPTER_RE = re.compile(
 )
 SPONSOR_TEXT_RE = re.compile(
     r"(?i)(this video is sponsored by|today'?s sponsor|thanks to .* for sponsoring|"
-    r"use (my )?(promo )?code|link in the description.*(off|free|discount|trial)|"
-    r"check out (nordvpn|surfshark|expressvpn|squarespace|audible|betterhelp|brilliant|skillshare|raid shadow)|"
+    r"thank you .* for (making this|sponsoring)|made possible by|"
+    r"use (my )?(promo )?code|link in the description.*(off|free|discount|trial|download)|"
+    r"download .{1,30} (for free|right now|today|on (ios|android|apple|google play))|"
+    r"on android (and|or) (ios|apple)|get it on google play|app store and google play|"
+    r"\b(brawl stars|nordvpn|surfshark|expressvpn|squarespace|audible|betterhelp|"
+    r"brilliant|skillshare|raid shadow|honey|factor meals|athletic greens|established titles)\b|"
     r"percent off your first|first month free|go to [a-z0-9-]+\.com/)"
 )
 AUTO_EMOJIS = {
@@ -523,22 +527,28 @@ def analyze_face_framing(path: str, start: float = 0.0, dur: float | None = None
         per_frame.append((rel_t, _merge_face_boxes(found)))
     if not per_frame:
         return {"mode": "crop"}
-    # 1) Check for 2-speaker podcast / interview framing (distinct left + right speakers)
+    # 1) Check for TRUE 2-speaker podcast/interview framing ONLY (never trigger on crowds/vlogs!)
+    # Requires: exactly 2 prominent faces (no 3+ crowd faces), both sizable (>=8% frame width),
+    # similar size ratio (<=1.8x), clearly separated left/right, AND steady positions across frames.
     two_pairs = []
     for _, fbs in per_frame:
-        if len(fbs) >= 2:
-            top2 = sorted(fbs[:3], key=lambda b: b[0])
-            left_b, right_b = top2[0], top2[-1]
-            lcx, lcy = left_b[0] + left_b[2] / 2, left_b[1] + left_b[3] / 2
-            rcx, rcy = right_b[0] + right_b[2] / 2, right_b[1] + right_b[3] / 2
-            if lcx < 0.48 and rcx > 0.52 and (rcx - lcx) >= 0.22:
+        if len(fbs) == 2:
+            left_b, right_b = sorted(fbs, key=lambda b: b[0])
+            lw, rw = left_b[2], right_b[2]
+            lcx, lcy = left_b[0] + lw / 2, left_b[1] + left_b[3] / 2
+            rcx, rcy = right_b[0] + rw / 2, right_b[1] + right_b[3] / 2
+            size_ratio = max(lw, rw) / max(min(lw, rw), 1e-4)
+            if (lw >= 0.08 and rw >= 0.08 and size_ratio <= 1.8
+                    and lcx < 0.45 and rcx > 0.55 and (rcx - lcx) >= 0.25):
                 two_pairs.append(((lcx, lcy), (rcx, rcy)))
-    if len(two_pairs) >= max(3, int(len(per_frame) * 0.40)):
-        lx = float(np.median([p[0][0] for p in two_pairs]))
-        ly = float(np.median([p[0][1] for p in two_pairs]))
-        rx = float(np.median([p[1][0] for p in two_pairs]))
-        ry = float(np.median([p[1][1] for p in two_pairs]))
-        return {"mode": "split", "left": (lx, ly), "right": (rx, ry)}
+    if len(two_pairs) >= max(4, int(len(per_frame) * 0.50)):
+        lxs = [p[0][0] for p in two_pairs]
+        rxs = [p[1][0] for p in two_pairs]
+        # Podcast cameras are steady; reject chaotic moving vlogs/crowds
+        if float(np.std(lxs)) < 0.06 and float(np.std(rxs)) < 0.06:
+            return {"mode": "split",
+                    "left": (float(np.median(lxs)), float(np.median([p[0][1] for p in two_pairs]))),
+                    "right": (float(np.median(rxs)), float(np.median([p[1][1] for p in two_pairs])))}
     # 2) Single-speaker shot-aware face tracking (snaps cleanly on camera cuts, smooths within shots)
     pts = []
     for rel_t, fbs in per_frame:
@@ -1688,6 +1698,9 @@ class Clip:
     ai_titles: list = field(default_factory=list)
     ai_pinned_comment: str = ""
     framing: dict | None = None
+    orig_start: float | None = None
+    orig_end: float | None = None
+    orig_peak: float | None = None
 
     @property
     def dur(self):
@@ -2476,8 +2489,10 @@ def apply_jump_cuts(src: str, info: dict, clip: Clip, loud: np.ndarray | None, c
          "-i", os.path.abspath(src), "-filter_complex", ";".join(g), *maps,
          "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-pix_fmt", "yuv420p", "-r", str(fps),
          str(out_jc)])
-    # Remap clip metadata to the new jump-cut timeline (0 .. kept_d)
+    # Remap clip metadata to the new jump-cut timeline (0 .. kept_d), preserving original times for credits/JSON
     orig_start = clip.start
+    if clip.orig_start is None:
+        clip.orig_start, clip.orig_end, clip.orig_peak = clip.start, clip.end, clip.peak
     new_words = []
     for ws, we, w in clip.words:
         rw0 = remap_time_for_keeps(ws - orig_start, keeps)
@@ -2812,7 +2827,8 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
 
 
 def pick_best_thumbnail(video: Path, peak: float, dur: float, dst: Path, cdir: Path) -> None:
-    """Grab 7 candidate frames around the peak and keep the sharpest frame with a clear face."""
+    """Scan 7 candidate frames around the peak in RAM (zero temp image writes/deletes -> AV friendly!)
+    and save only the single sharpest frame with a clear face."""
     try:
         import cv2
         casc = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
@@ -2822,33 +2838,28 @@ def pick_best_thumbnail(video: Path, peak: float, dur: float, dst: Path, cdir: P
         return
     a = max(0.3, peak - 2.0)
     b = min(max(a + 0.5, dur - 0.3), peak + 2.0)
-    best_score, best_img = -1.0, None
-    for idx_t, t in enumerate(np.linspace(a, b, 7)):
-        fp = cdir / f"thumb_cand_{idx_t}.jpg"
+    best_score, best_t = -1.0, max(0.0, peak)
+    W = 360
+    for t in np.linspace(a, b, 7):
         try:
-            run([FFMPEG, "-y", "-v", "error", "-ss", f"{float(t):.2f}", "-i", str(video),
-                 "-frames:v", "1", "-q:v", "2", str(fp)])
-            im = cv2.imread(str(fp))
-            fp.unlink(missing_ok=True)
-            if im is None:
+            raw = subprocess.run(**NOWIN, args=[FFMPEG, "-v", "error", "-ss", f"{float(t):.2f}", "-i", str(video),
+                                                 "-frames:v", "1", "-vf", f"scale={W}:-2,format=gray",
+                                                 "-f", "rawvideo", "-"], capture_output=True).stdout
+            if not raw:
                 continue
-            h0, w0 = im.shape[:2]
-            rw = 360
-            rh = max(64, int(h0 * rw / max(w0, 1)))
-            gray = cv2.cvtColor(cv2.resize(im, (rw, rh)), cv2.COLOR_BGR2GRAY)
+            h = len(raw) // W
+            if h < 40:
+                continue
+            gray = np.frombuffer(raw[:W * h], np.uint8).reshape(h, W)
             sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
             faces = casc.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=4, minSize=(32, 32))
-            face_bonus = 1.6 if len(faces) > 0 else 1.0
-            sc = sharpness * face_bonus
+            sc = sharpness * (1.6 if len(faces) > 0 else 1.0)
             if sc > best_score:
-                best_score, best_img = sc, im
+                best_score, best_t = sc, float(t)
         except Exception:
-            fp.unlink(missing_ok=True)
-    if best_img is not None:
-        cv2.imwrite(str(dst), best_img, [cv2.IMWRITE_JPEG_QUALITY, 92])
-    else:
-        run([FFMPEG, "-y", "-v", "error", "-ss", f"{max(0.0, peak):.2f}", "-i", str(video),
-             "-frames:v", "1", "-q:v", "2", str(dst)])
+            continue
+    run([FFMPEG, "-y", "-v", "error", "-ss", f"{best_t:.2f}", "-i", str(video),
+         "-frames:v", "1", "-q:v", "2", str(dst)])
 
 
 def best_action_window(main: Path, P: float, D: float, win: float = 1.2) -> tuple[float, float]:
@@ -3616,7 +3627,9 @@ def write_post_kit(out: Path, title: str, c, offset: float, src: str, meta: dict
     who = meta.get("uploader") or meta.get("channel") or ""
     site = {"Youtube": "YouTube", "TwitchVod": "Twitch", "Kick": "Kick"}.get(meta.get("extractor_key", ""),
                                                                           meta.get("extractor_key", ""))
-    t = int(offset + c.start)
+    orig_s = c.orig_start if getattr(c, "orig_start", None) is not None else c.start
+    orig_p = c.orig_peak if getattr(c, "orig_peak", None) is not None else c.peak
+    t = int(offset + orig_s)
     link = ""
     if re.match(r"^https?://", src):
         if "twitch.tv" in src:
@@ -3639,7 +3652,7 @@ def write_post_kit(out: Path, title: str, c, offset: float, src: str, meta: dict
             break
     tags += ["#viral", "#clips"]
     vs, vwhy = compute_viral_score(c)
-    titles = (getattr(c, "ai_titles", None) or [])[:3] or hook_title_options(who, quote, offset + c.peak)
+    titles = (getattr(c, "ai_titles", None) or [])[:3] or hook_title_options(who, quote, offset + orig_p)
     pinned = getattr(c, "ai_pinned_comment", "") or (
         f"Did you expect that from {who}? Comment below 👇" if who else "Wait for the ending — what would you do? 👇"
     )
@@ -4356,7 +4369,10 @@ def main(argv=None):
                         outputs.append(out)
                         d_out = probe(str(out))["duration"]
                         durs.append(d_out)
-                        tt = int(offset + c.start)
+                        _cs = c.orig_start if getattr(c, "orig_start", None) is not None else c.start
+                        _ce = c.orig_end if getattr(c, "orig_end", None) is not None else c.end
+                        _cp = c.orig_peak if getattr(c, "orig_peak", None) is not None else c.peak
+                        tt = int(offset + _cs)
                         link = (f"{src_in}?t={tt // 3600}h{tt % 3600 // 60}m{tt % 60}s" if "twitch.tv" in src_in
                                 else f"{src_in}{'&' if '?' in src_in else '?'}t={tt}s") if is_url else src_in
                         made.append({"file": out, "score": c.score, "who": SOURCE_INFO["who"], "dur": d_out,
@@ -4374,9 +4390,9 @@ def main(argv=None):
                         report.append({"file": out.name, "thumbnail": out.with_suffix(".jpg").name,
                                        "title": title, "rank": rank, "source": src_in,
                                        "moment": fmt_time(center) if center else None,
-                                       "start": round(c.start + offset, 2), "end": round(c.end + offset, 2),
-                                       "start_hms": fmt_time(c.start + offset),
-                                       "peak_hms": fmt_time(c.peak + offset),
+                                       "start": round(_cs + offset, 2), "end": round(_ce + offset, 2),
+                                       "start_hms": fmt_time(_cs + offset),
+                                       "peak_hms": fmt_time(_cp + offset),
                                        "score": round(c.score, 3),
                                        "viral_score": c.viral_score or compute_viral_score(c)[0],
                                        "viral_why": c.viral_why or compute_viral_score(c)[1],
