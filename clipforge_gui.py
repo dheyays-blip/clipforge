@@ -664,5 +664,28 @@ class App(tk.Tk):
             messagebox.showerror("ClipForge", "Something went wrong - see the log.")
 
 
+def _run_cli(argv: list[str]) -> None:
+    """Headless CLI mode for ClipForge.exe (supports --log-file since --windowed exe has no console)."""
+    args = list(argv)
+    log_path = None
+    if "--log-file" in args:
+        idx = args.index("--log-file")
+        if idx + 1 < len(args):
+            log_path = args[idx + 1]
+            del args[idx:idx + 2]
+    if log_path:
+        lp = Path(log_path)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        with open(lp, "w", encoding="utf-8", buffering=1) as fh:
+            with contextlib.redirect_stdout(fh), contextlib.redirect_stderr(fh):
+                clipforge.main(args)
+    else:
+        clipforge.main(args)
+
+
 if __name__ == "__main__":
-    App().mainloop()
+    import sys
+    if len(sys.argv) > 1:
+        _run_cli(sys.argv[1:])
+    else:
+        App().mainloop()
