@@ -1,15 +1,27 @@
 #!/usr/bin/env python3
-"""Simple desktop window for ClipForge (uses only the Python standard library)."""
+"""ClipForge Studio — Modern Dark Desktop UI (uses only Python stdlib Tkinter)."""
 import contextlib
 import io
+import json
+import os
 import queue
-import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import clipforge
+
+BG = "#0f1117"
+CARD = "#171b26"
+FIELD = "#202636"
+FG = "#f1f5f9"
+MUTED = "#94a3b8"
+ACCENT = "#7c3aed"
+ACCENT_HOV = "#8b5cf6"
+CYAN = "#06b6d4"
+WARN = "#f59e0b"
+BORDER = "#2a3245"
 
 
 class _QueueWriter(io.TextIOBase):
@@ -22,244 +34,289 @@ class _QueueWriter(io.TextIOBase):
 
 
 class App(tk.Tk):
+    SETTINGS = Path.home() / ".clipforge_settings_v6.json"
+
     def __init__(self):
         super().__init__()
-        self.title("ClipForge 2.0 - YouTube & Stream Auto Clipper")
+        self.title("ClipForge Studio — AI YouTube & Stream Clipper")
         sh = self.winfo_screenheight()
-        self.geometry(f"880x{min(980, sh - 120)}+40+10")
+        self.geometry(f"940x{min(960, sh - 90)}+40+10")
+        self.configure(bg=BG)
         self.q = queue.Queue()
         self.keep_order_next = False
         self.last_find = False
+        self.pack_folder = None
+        self.vars = {}
+        self._setup_theme()
+        self._build_ui()
+        self.load_settings()
         self.after(100, self.poll)
-        # bottom bar (always visible): Make clips button + progress log
-        bottom = ttk.Frame(self, padding=(12, 4, 12, 12))
-        bottom.pack(side="bottom", fill="x")
-        self.btn = ttk.Button(bottom, text="Make clips", command=self.start)
-        self.btn.pack(fill="x", pady=(0, 6), ipady=4)
-        self.log = tk.Text(bottom, height=9, bg="#111", fg="#ddd")
-        self.log.pack(fill="x")
-        # scrollable settings area (mouse wheel works anywhere on it)
-        outer = ttk.Frame(self)
-        outer.pack(side="top", fill="both", expand=True)
-        canvas = tk.Canvas(outer, highlightthickness=0)
-        sb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+
+    def _setup_theme(self):
+        st = ttk.Style(self)
+        try:
+            st.theme_use("clam")
+        except Exception:
+            pass
+        st.configure(".", background=BG, foreground=FG, font=("Segoe UI", 9))
+        st.configure("TFrame", background=BG)
+        st.configure("Card.TFrame", background=CARD)
+        st.configure("TLabel", background=BG, foreground=FG)
+        st.configure("Card.TLabel", background=CARD, foreground=FG)
+        st.configure("Muted.TLabel", background=CARD, foreground=MUTED, font=("Segoe UI", 8))
+        st.configure("Warn.TLabel", background=CARD, foreground=WARN, font=("Segoe UI", 8))
+        st.configure("Head.TLabel", background=CARD, foreground=CYAN, font=("Segoe UI", 10, "bold"))
+        st.configure("Title.TLabel", background=BG, foreground=FG, font=("Segoe UI", 15, "bold"))
+        st.configure("Sub.TLabel", background=BG, foreground=MUTED, font=("Segoe UI", 9))
+        st.configure("TEntry", fieldbackground=FIELD, foreground=FG, insertcolor=FG, bordercolor=BORDER)
+        st.configure("TCombobox", fieldbackground=FIELD, background=FIELD, foreground=FG,
+                     arrowcolor=FG, bordercolor=BORDER, selectbackground=ACCENT, selectforeground=FG)
+        st.map("TCombobox", fieldbackground=[("readonly", FIELD)], foreground=[("readonly", FG)])
+        st.configure("TCheckbutton", background=CARD, foreground=FG)
+        st.map("TCheckbutton", background=[("active", CARD)], foreground=[("active", FG)])
+        st.configure("TButton", background=FIELD, foreground=FG, bordercolor=BORDER, padding=(10, 5))
+        st.map("TButton", background=[("active", BORDER)], foreground=[("active", FG)])
+        st.configure("Accent.TButton", background=ACCENT, foreground="#ffffff",
+                     font=("Segoe UI", 10, "bold"), padding=(14, 9))
+        st.map("Accent.TButton", background=[("active", ACCENT_HOV), ("disabled", BORDER)])
+        st.configure("TNotebook", background=BG, borderwidth=0)
+        st.configure("TNotebook.Tab", background=CARD, foreground=MUTED, padding=(16, 7),
+                     font=("Segoe UI", 9, "bold"))
+        st.map("TNotebook.Tab", background=[("selected", ACCENT)], foreground=[("selected", "#ffffff")])
+        st.configure("Horizontal.TProgressbar", troughcolor=FIELD, background=CYAN, bordercolor=BORDER)
+        self.option_add("*TCombobox*Listbox.background", FIELD)
+        self.option_add("*TCombobox*Listbox.foreground", FG)
+        self.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
+
+    def _make_scrollable(self, parent):
+        canvas = tk.Canvas(parent, bg=BG, highlightthickness=0)
+        sb = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
         canvas.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         canvas.pack(side="left", fill="both", expand=True)
-        f = ttk.Frame(canvas, padding=12)
-        win = canvas.create_window((0, 0), window=f, anchor="nw")
-        f.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        inner = ttk.Frame(canvas, style="Card.TFrame", padding=14)
+        win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width))
+        canvas.bind("<Enter>", lambda _e: self._bind_wheel(canvas))
+        inner.columnconfigure(1, weight=1)
+        return inner
+
+    def _bind_wheel(self, canvas):
         self.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120), "units"))
-        self.bind_all("<Button-4>", lambda e: canvas.yview_scroll(-1, "units"))
-        self.bind_all("<Button-5>", lambda e: canvas.yview_scroll(1, "units"))
-        f.columnconfigure(1, weight=1)
-        self.vars = {}
-        row = 0
+        self.bind_all("<Button-4>", lambda _e: canvas.yview_scroll(-1, "units"))
+        self.bind_all("<Button-5>", lambda _e: canvas.yview_scroll(1, "units"))
 
-        def add(label, key, default="", browse=None, widget="entry", values=None, on_change=None, show=None):
-            nonlocal row
-            ttk.Label(f, text=label).grid(row=row, column=0, sticky="w", pady=3)
-            v = tk.StringVar(value=default)
-            self.vars[key] = v
-            if widget in ("combo", "editcombo"):
-                cb = ttk.Combobox(f, textvariable=v, values=values,
-                                  state="readonly" if widget == "combo" else "normal")
-                cb.grid(row=row, column=1, sticky="ew")
-                if on_change:
-                    cb.bind("<<ComboboxSelected>>", lambda _e: on_change(v.get()))
-            else:
-                kw = {"show": show} if show else {}
-                ttk.Entry(f, textvariable=v, **kw).grid(row=row, column=1, sticky="ew")
-            if browse:
-                ttk.Button(f, text="Browse", command=lambda: self.browse(v, browse)).grid(
-                    row=row, column=2, padx=4)
-            row += 1
+    def _build_ui(self):
+        # Top banner
+        top = ttk.Frame(self, padding=(14, 10, 14, 4))
+        top.pack(side="top", fill="x")
+        ttk.Label(top, text="⚡ ClipForge Studio", style="Title.TLabel").pack(side="left")
+        ttk.Label(top, text="   YouTube Video & Stream Viral Clipper — 100% Free & Local",
+                  style="Sub.TLabel").pack(side="left", pady=(4, 0))
+        ttk.Button(top, text="Open Output", command=self.open_output).pack(side="right")
 
-        def header(text):
-            nonlocal row
-            ttk.Label(f, text=text, font=("Segoe UI", 10, "bold")).grid(
-                row=row, column=0, columnspan=3, sticky="w", pady=(10, 2))
-            row += 1
+        # Bottom action bar (always visible)
+        bottom = ttk.Frame(self, padding=(14, 6, 14, 12))
+        bottom.pack(side="bottom", fill="x")
+        btn_row = ttk.Frame(bottom)
+        btn_row.pack(fill="x", pady=(0, 6))
+        self.btn = ttk.Button(btn_row, text="🚀  MAKE VIRAL CLIPS", style="Accent.TButton", command=self.start)
+        self.btn.pack(side="left", fill="x", expand=True)
+        self.status_lbl = ttk.Label(bottom, text="Ready — paste a YouTube link or video file above.",
+                                    foreground=CYAN)
+        self.status_lbl.pack(anchor="w", pady=(0, 3))
+        self.prog = ttk.Progressbar(bottom, mode="indeterminate")
+        self.prog.pack(fill="x", pady=(0, 6))
+        self.log = tk.Text(bottom, height=8, bg="#090b10", fg="#cbd5e1", insertbackground=FG,
+                           relief="flat", font=("Consolas", 9), padx=8, pady=6)
+        self.log.pack(fill="x")
 
-        header("1. What to clip")
-        add("Quick Preset (1-click)", "preset", "YouTube Video (Smart)", widget="combo",
-            values=["YouTube Video (Smart)", "Podcast / Interview", "Gaming Video",
-                    "Livestream / IRL", "Top 5 Countdown", "Custom"],
-            on_change=self.apply_preset)
-        ttk.Label(f, foreground="#666", text="Pick a preset to auto-fill the best layout, captions, length & jump-cuts "
-                  "(you can still tweak anything below).", wraplength=560).grid(
-            row=row, column=1, columnspan=2, sticky="w")
-        row += 1
-        add("Video type", "mode", "Auto (picks for you)", widget="combo",
-            values=["Auto (picks for you)", "Short video (5-45 min, e.g. YouTube)",
-                    "Long video / stream (hours - Twitch, Kick or long YouTube)"])
-        ttk.Label(f, foreground="#666", text="YouTube links use the 'Most replayed' graph automatically (the parts "
-                  "viewers rewatched most). Otherwise: short = downloads the whole video and scans it. "
-                  "Twitch = Smart scan: listens to the audio of the whole stream first (~70 MB/hour), then downloads "
-                  "video only around the best moments. With timestamps, only those moments are downloaded.",
-                  wraplength=560).grid(row=row, column=1, columnspan=2, sticky="w")
-        row += 1
-        ttk.Label(f, text="Streams / videos\n(one per line)").grid(row=row, column=0, sticky="nw", pady=3)
-        self.links = tk.Text(f, height=4, wrap="none")
-        self.links.grid(row=row, column=1, sticky="ew")
-        ttk.Button(f, text="Add file", command=self.add_file).grid(row=row, column=2, padx=4, sticky="n")
-        row += 1
-        ttk.Label(f, foreground="#666", text="YouTube / Twitch / Kick links or video files, one per line. Optional "
-                  "timestamps per line: https://www.twitch.tv/videos/123 | 3:00:35, 1:22:10",
-                  wraplength=560).grid(row=row, column=1, columnspan=2, sticky="w")
-        row += 1
-        add("Timestamps (e.g. 3:00:35, 1:22:10)", "moments", "")
-        ttk.Label(f, foreground="#666", text="Tip: a Twitch link with ?t=3h0m35s works alone. One clip per "
-                  "timestamp, only ~2 min downloaded each. Leave empty to scan the whole video / range below.",
-                  wraplength=560).grid(row=row, column=1, columnspan=2, sticky="w")
-        row += 1
-        add("…or scan from (optional)", "start", "")
-        add("…to (optional)", "end", "")
-        add("What to make", "make", "Separate clips", widget="combo",
-            values=["Separate clips", "Compilation - Best-of (1 in a billion style)",
-                    "Compilation - Top 5 countdown (#5 to #1)"])
-        add("How many clips / moments in the Short", "num", "5")
-        add("Moments per stream (several links)", "per_stream", "3")
-        self.find_only = tk.BooleanVar(value=False)
-        ttk.Checkbutton(f, text="Only FIND moments first (fast): saves a preview picture per moment + moments.txt. "
-                        "Then put the timestamps you like in 'Timestamps' and run again to make just those clips",
-                        variable=self.find_only).grid(row=row, column=1, columnspan=2, sticky="w")
-        row += 1
-        self.chat_peaks = tk.BooleanVar(value=False)
-        ttk.Checkbutton(f, text="Use chat for exact peaks (slower; YouTube fetches only each hot section's chat)",
-                        variable=self.chat_peaks).grid(row=row, column=1, columnspan=2, sticky="w")
-        row += 1
+        # Tabs
+        nb = ttk.Notebook(self)
+        nb.pack(side="top", fill="both", expand=True, padx=14, pady=4)
+        tab_studio = ttk.Frame(nb)
+        tab_pro = ttk.Frame(nb)
+        nb.add(tab_studio, text="🎬  Studio (Quick Mode)")
+        nb.add(tab_pro, text="⚙️  Pro Controls & Compilations")
 
-        header("2. Output")
-        add("Save clips to (needs free space)", "out", str(Path.home() / "ClipForge_output"), browse="dir")
-        add("Final videos for", "platform", "all", widget="combo", values=["all", "youtube", "insta", "snap"])
-        add("Download quality", "quality", "720", widget="combo", values=["480", "720", "1080", "best"])
+        f1 = self._make_scrollable(tab_studio)
+        f2 = self._make_scrollable(tab_pro)
 
-        header("3. Style")
-        add("Clip length (sec)", "length", "35")
-        add("Layout", "layout", "smart_face (track speaker / 2-person split)", widget="combo",
-            values=["smart_face (track speaker / 2-person split)",
-                    "auto (stack if a facecam is found, else crop)", "crop", "stack", "blur",
-                    "landscape (wide - NOT for Shorts/Reels/Snap)"])
-        add("Facecam box (empty = auto-detect)", "facecam", "")
-        add("Caption style", "caption_style", "hormozi (bold active-word pop)", widget="combo",
-            values=["hormozi (bold active-word pop)", "clean", "podcast", "classic"])
-        add("Caption language", "caption_lang", "Auto-detect", widget="combo",
-            values=["Auto-detect", "English (en)", "Hindi (hi)", "Hinglish (Hindi -> Roman)", "Spanish (es)"])
-        add("Caption colour", "caption_color", "yellow", widget="combo",
-            values=["yellow", "green", "red", "cyan", "pink"])
-        add("Commentary (story narrator)", "commentary", "off", widget="editcombo", values=["off", "auto"])
-        ttk.Label(f, foreground="#666", text="auto = mysterious narrator: hook at the start, 'Wait for it...' + "
-                  "whoosh before the big moment, boom on it, reaction after. Or type your own 3 lines like: "
-                  "This was a normal drive... | Wait for it... | He did NOT see that coming",
-                  wraplength=560).grid(row=row, column=1, columnspan=2, sticky="w")
-        row += 1
-        add("Voiceover ('off', 'auto' or your text)", "voiceover", "off")
-        add("Voice", "voice", "en-US-ChristopherNeural", widget="combo",
-            values=["en-US-ChristopherNeural", "en-US-GuyNeural", "en-US-AriaNeural", "en-US-ChristopherNeural",
-                    "en-GB-RyanNeural", "en-IN-PrabhatNeural", "hi-IN-MadhurNeural", "es-ES-AlvaroNeural"])
-        add("Outro text (optional)", "outro", "Follow for more!")
-        add("Background music (pick or Browse)", "music", "none", browse="dir", widget="editcombo",
-            values=["none", "hype", "chill", "suspense", "auto"])
-        ttk.Label(f, foreground="#666", text="hype / chill / suspense = built-in copyright-free beats that "
-                  "get quieter when the streamer talks. Or Browse to a folder of your own music.",
-                  wraplength=560).grid(row=row, column=1, columnspan=2, sticky="w")
-        row += 1
-        add("Caption accuracy (Whisper)", "whisper_model", "base", widget="combo",
-            values=["tiny", "base", "small", "medium"])
+        def make_helpers(frame):
+            r = [0]
+
+            def add(label, key, default="", browse=None, widget="entry", values=None, on_change=None, show=None):
+                ttk.Label(frame, text=label, style="Card.TLabel").grid(row=r[0], column=0, sticky="w", pady=4, padx=(0, 10))
+                v = tk.StringVar(value=default)
+                self.vars[key] = v
+                if widget in ("combo", "editcombo"):
+                    cb = ttk.Combobox(frame, textvariable=v, values=values,
+                                      state="readonly" if widget == "combo" else "normal")
+                    cb.grid(row=r[0], column=1, sticky="ew", pady=3)
+                    if on_change:
+                        cb.bind("<<ComboboxSelected>>", lambda _e: on_change(v.get()))
+                else:
+                    kw = {"show": show} if show else {}
+                    ttk.Entry(frame, textvariable=v, **kw).grid(row=r[0], column=1, sticky="ew", pady=3)
+                if browse:
+                    ttk.Button(frame, text="Browse", command=lambda: self.browse(v, browse)).grid(
+                        row=r[0], column=2, padx=(6, 0))
+                r[0] += 1
+
+            def head(text):
+                ttk.Label(frame, text=text, style="Head.TLabel").grid(
+                    row=r[0], column=0, columnspan=3, sticky="w", pady=(10, 4))
+                r[0] += 1
+
+            def note(text, warn=False):
+                ttk.Label(frame, text=text, style="Warn.TLabel" if warn else "Muted.TLabel",
+                          wraplength=600).grid(row=r[0], column=1, columnspan=2, sticky="w", pady=(0, 4))
+                r[0] += 1
+
+            def check(text, var):
+                ttk.Checkbutton(frame, text=text, variable=var).grid(
+                    row=r[0], column=1, columnspan=2, sticky="w", pady=2)
+                r[0] += 1
+
+            return r, add, head, note, check
+
+        # --- TAB 1: STUDIO (1-CLICK YOUTUBE VIDEO FLOW) ---
+        r1, add1, head1, note1, check1 = make_helpers(f1)
+        head1("1. Quick Preset & Source")
+        add1("1-Click Preset", "preset", "YouTube Video Pro", widget="combo",
+             values=["YouTube Video Pro", "Podcast / Interview", "Gaming Video",
+                     "Livestream / IRL", "Top 5 Countdown", "Custom"],
+             on_change=self.apply_preset)
+        note1("YouTube Video Pro auto-enables: instant transcript story mining, sponsor skipping, "
+              "smart face tracking / 2-speaker split, Submagic captions + auto emojis, jump-cuts & studio polish.")
+
+        ttk.Label(f1, text="YouTube links / videos\n(one per line)", style="Card.TLabel").grid(
+            row=r1[0], column=0, sticky="nw", pady=4, padx=(0, 10))
+        self.links = tk.Text(f1, height=4, wrap="none", bg=FIELD, fg=FG, insertbackground=FG,
+                             relief="flat", font=("Segoe UI", 9), padx=6, pady=6)
+        self.links.grid(row=r1[0], column=1, sticky="ew", pady=3)
+        ttk.Button(f1, text="Add file", command=self.add_file).grid(row=r1[0], column=2, padx=(6, 0), sticky="n")
+        r1[0] += 1
+        note1("Paste any YouTube / Twitch / Kick link or local video. Optional timestamps: link | 3:05, 12:40")
+
+        add1("What to make", "make", "Separate clips", widget="combo",
+             values=["Separate clips", "Compilation - Best-of (1 in a billion style)",
+                     "Compilation - Top 5 countdown (#5 to #1)"])
+        add1("How many clips", "num", "5")
+        add1("Clip length (sec)", "length", "35")
+        add1("Save clips to", "out", str(Path.home() / "ClipForge_output"), browse="dir")
+
+        head1("2. Viral Look & Captions")
+        add1("Layout / Framing", "layout", "smart_face (track speaker / 2-person split)", widget="combo",
+             values=["smart_face (track speaker / 2-person split)",
+                     "auto (stack if a facecam is found, else crop)", "crop", "stack", "blur",
+                     "landscape (wide - NOT for Shorts/Reels/Snap)"])
+        add1("Caption style", "caption_style", "submagic (bold pop + auto emojis)", widget="combo",
+             values=["submagic (bold pop + auto emojis)", "hormozi (bold active-word pop)",
+                     "clean", "podcast", "classic"])
+        add1("Caption language", "caption_lang", "Auto-detect", widget="combo",
+             values=["Auto-detect", "English (en)", "Hindi (hi)", "Hinglish (Hindi -> Roman)", "Spanish (es)"])
+        add1("Caption colour", "caption_color", "yellow", widget="combo",
+             values=["yellow", "green", "red", "cyan", "pink"])
+
         self.captions = tk.BooleanVar(value=True)
-        ttk.Checkbutton(f, text="Captions (Whisper)", variable=self.captions).grid(row=row, column=1, sticky="w")
-        row += 1
+        check1("Burn-in Captions (Whisper)", self.captions)
         self.jump_cuts = tk.BooleanVar(value=True)
-        ttk.Checkbutton(f, text="Auto jump-cuts: trim dead-air silences (>0.65s) for snappy YouTube Shorts pacing",
-                        variable=self.jump_cuts).grid(row=row, column=1, columnspan=2, sticky="w")
-        row += 1
-        add("AI Viral Brain key (optional Gemini)", "gemini_key", "", show="*")
-        ttk.Label(f, foreground="#666", text="Optional free key from aistudio.google.com — upgrades Viral Scores, "
-                  "hook titles & pinned comments. Leave empty for 100% offline mode.", wraplength=560).grid(
-            row=row, column=1, columnspan=2, sticky="w")
-        row += 1
-        header("4. Compilation style")
-        add("Title header (2 lines, optional)", "header", "")
-        ttk.Label(f, foreground="#666", text="e.g. TOP 5 CRAZIEST SPEED | MOMENTS IN ASIA  (empty = automatic from "
-                  "the streamer + countries)", wraplength=560).grid(row=row, column=1, columnspan=2, sticky="w")
-        row += 1
-        add("Sound at the end of each moment", "stings", "built-in (matched to the moment)", browse="dir",
-            widget="editcombo", values=["built-in (matched to the moment)", "off"])
-        ttk.Label(f, foreground="#666", text="Built-in: shock = deep boom + 💀, funny = trombone/boing + 😭, hype = "
-                  "air horn + 🔥, awkward = crickets + 😐, wholesome = chime + ❤️. Or Browse to a folder of your own "
-                  "sounds (one per moment).", wraplength=560).grid(row=row, column=1, columnspan=2, sticky="w")
-        row += 1
-        ttk.Button(f, text="Save sound preview (all built-in sounds, names on screen)",
-                   command=self.sfx_preview).grid(row=row, column=1, sticky="w", pady=3)
-        row += 1
-        ttk.Button(f, text="Make sound pack from a YouTube video with chapters", command=self.sound_pack).grid(
-            row=row, column=1, sticky="w", pady=3)
-        row += 1
-        ttk.Label(f, foreground="#a05000", text="Sound packs: check the video's terms (many say 'personal use only'); "
-                  "meme sounds in posted Shorts can get copyright claims or muted audio.", wraplength=560).grid(
-            row=row, column=1, columnspan=2, sticky="w")
-        row += 1
+        check1("Auto jump-cuts: cut dead-air pauses (>0.65s) for snappy retention", self.jump_cuts)
+        self.auto_emojis = tk.BooleanVar(value=True)
+        check1("Auto keyword emojis (Submagic style: 💰 🤯 🔥 🤫 💀)", self.auto_emojis)
+        self.voice_polish = tk.BooleanVar(value=True)
+        check1("Studio Voice Polish (denoise + presence EQ + vocal compressor)", self.voice_polish)
+        self.video_polish = tk.BooleanVar(value=True)
+        check1("Cinema Video Polish (crisp color + sharpening for mobile feeds)", self.video_polish)
+        self.dynamic_zoom = tk.BooleanVar(value=True)
+        check1("Dynamic Retention Zoom (subtle slow push-ins so frames never feel dead)", self.dynamic_zoom)
+        self.find_only = tk.BooleanVar(value=False)
+        check1("Find moments FIRST (fast preview strips + Viral Score picker before rendering)", self.find_only)
+
+        head1("3. Optional AI Viral Brain (Free Gemini Boost)")
+        add1("Gemini API Key (optional)", "gemini_key", "", show="*")
+        note1("Optional free key from aistudio.google.com — reads the instant YT transcript to pick "
+              "OpusClip-grade self-contained stories, Viral Scores, 3 titles & pinned comments. Blank = 100% offline.")
+
+        # --- TAB 2: PRO CONTROLS & COMPILATIONS ---
+        r2, add2, head2, note2, check2 = make_helpers(f2)
+        head2("Scan & Timing Controls")
+        add2("Video type", "mode", "Auto (picks for you)", widget="combo",
+             values=["Auto (picks for you)", "Short video (5-45 min, e.g. YouTube)",
+                     "Long video / stream (hours - Twitch, Kick or long YouTube)"])
+        add2("Timestamps (optional)", "moments", "")
+        add2("Scan from (optional)", "start", "")
+        add2("Scan to (optional)", "end", "")
+        add2("Moments per link (multi-link)", "per_stream", "3")
+        add2("Final videos for", "platform", "all", widget="combo", values=["all", "youtube", "insta", "snap"])
+        add2("Download quality", "quality", "720", widget="combo", values=["480", "720", "1080", "best"])
+        add2("Caption accuracy (Whisper)", "whisper_model", "base", widget="combo",
+             values=["tiny", "base", "small", "medium"])
+        add2("Facecam box (empty = auto)", "facecam", "")
+        self.chat_peaks = tk.BooleanVar(value=False)
+        check2("Use live chat spikes for exact peaks (slower; streams only)", self.chat_peaks)
+
+        head2("Audio, Music & Voiceover")
+        add2("Background music", "music", "none", browse="dir", widget="editcombo",
+             values=["none", "hype", "chill", "suspense", "auto"])
+        add2("Outro text (optional)", "outro", "Follow for more!")
+        add2("Commentary (story narrator)", "commentary", "off", widget="editcombo", values=["off", "auto"])
+        add2("Voiceover ('off', 'auto', text)", "voiceover", "off")
+        add2("Voice", "voice", "en-US-ChristopherNeural", widget="combo",
+             values=["en-US-ChristopherNeural", "en-US-GuyNeural", "en-US-AriaNeural",
+                     "en-GB-RyanNeural", "en-IN-PrabhatNeural", "hi-IN-MadhurNeural", "es-ES-AlvaroNeural"])
+
+        head2("Compilation & Top 5 Style")
+        add2("Title header (2 lines, optional)", "header", "")
+        add2("End-of-moment sound stings", "stings", "built-in (matched to the moment)", browse="dir",
+             widget="editcombo", values=["built-in (matched to the moment)", "off"])
+        ttk.Button(f2, text="Save sound preview (all built-in sounds)",
+                   command=self.sfx_preview).grid(row=r2[0], column=1, sticky="w", pady=3)
+        r2[0] += 1
+        ttk.Button(f2, text="Make sound pack from a YouTube video with chapters",
+                   command=self.sound_pack).grid(row=r2[0], column=1, sticky="w", pady=3)
+        r2[0] += 1
+        note2("Note: meme sound packs can trigger copyright claims on posted Shorts.", warn=True)
         self.ranking = tk.BooleanVar(value=True)
-        ttk.Checkbutton(f, text="Ranking list on screen (5. ... 1. fills in as each moment plays)",
-                        variable=self.ranking).grid(row=row, column=1, sticky="w")
-        row += 1
+        check2("Ranking list on screen (5. ... 1. fills in as each moment plays)", self.ranking)
         self.narrator = tk.BooleanVar(value=False)
-        ttk.Checkbutton(f, text="Narrator voiceover (off by default): intro, a short line before each moment, outro",
-                        variable=self.narrator).grid(row=row, column=1, sticky="w")
-        row += 1
-        add("Narrator voice", "narrator_voice", "en-US-BrianNeural", widget="combo",
-            values=["en-US-BrianNeural", "en-US-AndrewNeural", "en-US-EricNeural", "en-US-RogerNeural",
-                    "en-GB-RyanNeural", "en-IN-PrabhatNeural", "hi-IN-MadhurNeural", "en-US-ChristopherNeural"])
-        add("Your narrator lines (optional)", "narration", "")
-        ttk.Label(f, foreground="#666", text="Format: intro | line for 1st moment | 2nd | ... | outro. "
-                  "Leave a part empty to keep the automatic line.", wraplength=560).grid(
-            row=row, column=1, columnspan=2, sticky="w")
-        row += 1
-        ttk.Button(f, text="Save voice sample (listen before using)", command=self.voice_sample).grid(
-            row=row, column=1, sticky="w", pady=3)
-        row += 1
+        check2("Compilation narrator voiceover (off by default)", self.narrator)
+        add2("Narrator voice", "narrator_voice", "en-US-BrianNeural", widget="combo",
+             values=["en-US-BrianNeural", "en-US-AndrewNeural", "en-US-EricNeural", "en-US-RogerNeural",
+                     "en-GB-RyanNeural", "en-IN-PrabhatNeural", "hi-IN-MadhurNeural", "en-US-ChristopherNeural"])
+        add2("Your narrator lines (optional)", "narration", "")
+        ttk.Button(f2, text="Save voice sample", command=self.voice_sample).grid(
+            row=r2[0], column=1, sticky="w", pady=3)
+        r2[0] += 1
 
-        header("5. Viral edits")
+        head2("Extra Viral Edits & Safety")
         self.flash = tk.BooleanVar(value=False)
-        ttk.Checkbutton(f, text="Flash-forward hook: start with 1s of the big moment, then << REWIND",
-                        variable=self.flash).grid(row=row, column=1, sticky="w")
-        row += 1
+        check2("Flash-forward hook (1s teaser + << REWIND)", self.flash)
         self.replay = tk.BooleanVar(value=False)
-        ttk.Checkbutton(f, text="Instant replay (off by default): short slow-mo REPLAY, only when there is real action",
-                        variable=self.replay).grid(row=row, column=1, sticky="w")
-        row += 1
+        check2("Instant slow-mo REPLAY after peak", self.replay)
         self.memes = tk.BooleanVar(value=False)
-        ttk.Checkbutton(f, text="Meme sounds + stickers (off by default): vine boom on WHAT, sad trombone on BRUH, "
-                        "air horn on LET'S GO, LMAOOO on laughs", variable=self.memes).grid(
-            row=row, column=1, sticky="w")
-        row += 1
-        self.motion = tk.BooleanVar(value=True)
-        ttk.Checkbutton(f, text="Skip still screens: rank down moments over maps, menus or pause screens",
-                        variable=self.motion).grid(row=row, column=1, sticky="w")
-        row += 1
+        check2("Mid-clip meme sounds + text stickers", self.memes)
+        self.motion = tk.BooleanVar(value=False)
+        check2("Skip still screens (ON for gaming/streams, OFF for podcasts/talking-head YT)", self.motion)
         self.bleep = tk.BooleanVar(value=True)
-        ttk.Checkbutton(f, text="Bleep swear words in the first 5 seconds (YouTube limits reach for early swearing)",
-                        variable=self.bleep).grid(row=row, column=1, sticky="w")
-        row += 1
+        check2("Bleep swears in first 5s (protects YouTube reach)", self.bleep)
         self.censor = tk.BooleanVar(value=True)
-        ttk.Checkbutton(f, text="Hide swear words in captions (F**K) - safer for YouTube",
-                        variable=self.censor).grid(row=row, column=1, sticky="w")
-        row += 1
-        self.load_settings()
-
-    SETTINGS = Path.home() / ".clipforge_settings_v6.json"
+        check2("Hide swear words in captions (F**K)", self.censor)
 
     def apply_preset(self, name: str):
-        """1-click tuning for YouTube Videos, Podcasts, Gaming, Livestreams, or Top 5 Countdowns."""
         if name.startswith("YouTube Video"):
             self.vars["mode"].set("Auto (picks for you)")
             self.vars["make"].set("Separate clips")
             self.vars["length"].set("35")
             self.vars["layout"].set("smart_face (track speaker / 2-person split)")
-            self.vars["caption_style"].set("hormozi (bold active-word pop)")
+            self.vars["caption_style"].set("submagic (bold pop + auto emojis)")
             self.jump_cuts.set(True)
+            self.auto_emojis.set(True)
+            self.voice_polish.set(True)
+            self.video_polish.set(True)
+            self.dynamic_zoom.set(True)
             self.motion.set(False)
             self.memes.set(False)
         elif name.startswith("Podcast"):
@@ -269,6 +326,10 @@ class App(tk.Tk):
             self.vars["layout"].set("smart_face (track speaker / 2-person split)")
             self.vars["caption_style"].set("podcast")
             self.jump_cuts.set(True)
+            self.auto_emojis.set(False)
+            self.voice_polish.set(True)
+            self.video_polish.set(True)
+            self.dynamic_zoom.set(False)
             self.motion.set(False)
             self.memes.set(False)
         elif name.startswith("Gaming"):
@@ -278,6 +339,10 @@ class App(tk.Tk):
             self.vars["layout"].set("auto (stack if a facecam is found, else crop)")
             self.vars["caption_style"].set("hormozi (bold active-word pop)")
             self.jump_cuts.set(False)
+            self.auto_emojis.set(True)
+            self.voice_polish.set(False)
+            self.video_polish.set(True)
+            self.dynamic_zoom.set(False)
             self.motion.set(True)
         elif name.startswith("Livestream"):
             self.vars["mode"].set("Long video / stream (hours - Twitch, Kick or long YouTube)")
@@ -286,6 +351,10 @@ class App(tk.Tk):
             self.vars["layout"].set("auto (stack if a facecam is found, else crop)")
             self.vars["caption_style"].set("hormozi (bold active-word pop)")
             self.jump_cuts.set(False)
+            self.auto_emojis.set(False)
+            self.voice_polish.set(False)
+            self.video_polish.set(True)
+            self.dynamic_zoom.set(False)
             self.motion.set(True)
         elif name.startswith("Top 5"):
             self.vars["make"].set("Compilation - Top 5 countdown (#5 to #1)")
@@ -294,15 +363,18 @@ class App(tk.Tk):
             self.vars["layout"].set("auto (stack if a facecam is found, else crop)")
             self.vars["caption_style"].set("hormozi (bold active-word pop)")
             self.jump_cuts.set(False)
+            self.auto_emojis.set(False)
+            self.voice_polish.set(False)
+            self.video_polish.set(True)
+            self.dynamic_zoom.set(False)
             self.motion.set(True)
             self.narrator.set(False)
 
     def load_settings(self):
         try:
-            import json
             if self.SETTINGS.exists():
                 data = json.loads(self.SETTINGS.read_text(encoding="utf-8"))
-            else:   # carry over older settings (output folder, stings etc.) while adopting ClipForge 2.0 defaults
+            else:
                 data = {}
                 for oldname in (".clipforge_settings_v5.json", ".clipforge_settings_v4.json",
                                 ".clipforge_settings_v3.json", ".clipforge_settings_v2.json"):
@@ -310,24 +382,22 @@ class App(tk.Tk):
                     if old.exists():
                         data = json.loads(old.read_text(encoding="utf-8"))
                         break
-                for k in ("commentary", "layout", "music", "facecam", "length", "make"):
+                for k in ("commentary", "layout", "music", "facecam", "length", "make", "caption_style"):
                     data.pop(k, None)
             for k, v in data.items():
                 if k in self.vars and k not in ("input", "moments"):
                     self.vars[k].set(v)
-            if "jump_cuts" in data:
-                self.jump_cuts.set(bool(data["jump_cuts"]))
-            if "motion" in data:
-                self.motion.set(bool(data["motion"]))
+            for bname in ("jump_cuts", "auto_emojis", "voice_polish", "video_polish", "dynamic_zoom", "motion"):
+                if bname in data:
+                    getattr(self, bname).set(bool(data[bname]))
         except Exception:
             pass
 
     def save_settings(self):
         try:
-            import json
             payload = {k: v.get() for k, v in self.vars.items()}
-            payload["jump_cuts"] = self.jump_cuts.get()
-            payload["motion"] = self.motion.get()
+            for bname in ("jump_cuts", "auto_emojis", "voice_polish", "video_polish", "dynamic_zoom", "motion"):
+                payload[bname] = getattr(self, bname).get()
             self.SETTINGS.write_text(json.dumps(payload), encoding="utf-8")
         except Exception:
             pass
@@ -337,18 +407,25 @@ class App(tk.Tk):
         if p:
             var.set(p)
 
+    def open_output(self):
+        out = self.vars["out"].get().strip()
+        if out and Path(out).exists() and hasattr(os, "startfile"):
+            os.startfile(out)
+        else:
+            messagebox.showinfo("ClipForge", f"Output folder doesn't exist yet:\n{out}")
+
     def start(self):
         v = {k: x.get().strip() for k, x in self.vars.items()}
         v["input"] = self.links.get("1.0", "end").strip()
         if not v["input"]:
-            messagebox.showerror("ClipForge", "Paste a stream link or pick a video first")
+            messagebox.showerror("ClipForge", "Paste a YouTube link or pick a video first")
             return
         self.save_settings()
         cmd = [v["input"], "-o", v["out"],
                "-n", v["num"], "--length", v["length"], "--layout", v["layout"].split()[0],
                "--voiceover", v["voiceover"] or "off", "--voice", v["voice"],
                "--caption-color", v["caption_color"], "--whisper-model", v["whisper_model"],
-               "--caption-style", (v.get("caption_style") or "hormozi").split()[0],
+               "--caption-style", (v.get("caption_style") or "submagic").split()[0],
                "--platform", v["platform"]]
         cl = v.get("caption_lang", "")
         if cl.startswith("Hinglish"):
@@ -361,6 +438,14 @@ class App(tk.Tk):
             cmd += ["--language", "es"]
         if self.jump_cuts.get():
             cmd += ["--jump-cuts"]
+        if self.auto_emojis.get():
+            cmd += ["--auto-emojis"]
+        if self.voice_polish.get():
+            cmd += ["--voice-polish"]
+        if self.video_polish.get():
+            cmd += ["--video-polish"]
+        if self.dynamic_zoom.get():
+            cmd += ["--dynamic-zoom"]
         if v.get("gemini_key"):
             cmd += ["--gemini-key", v["gemini_key"]]
         cmd += ["--commentary", v["commentary"] or "off"]
@@ -417,9 +502,14 @@ class App(tk.Tk):
             cmd += ["--no-motion-check"]
         if not self.captions.get():
             cmd += ["--no-captions"]
+        self._begin_job(cmd, v["out"], "Working — scanning & creating viral clips...")
+
+    def _begin_job(self, argv, out, status_text):
         self.btn.config(state="disabled")
+        self.status_lbl.config(text=status_text)
+        self.prog.start(12)
         self.log.delete("1.0", "end")
-        threading.Thread(target=self.worker, args=(cmd, v["out"]), daemon=True).start()
+        threading.Thread(target=self.worker, args=(argv, out), daemon=True).start()
 
     def add_file(self):
         p = filedialog.askopenfilename()
@@ -429,72 +519,60 @@ class App(tk.Tk):
 
     def voice_sample(self):
         out = self.vars["out"].get().strip()
-        self.btn.config(state="disabled")
-        self.log.delete("1.0", "end")
         self.last_find = False
         argv = ["--voice-sample", "-o", out, "--narrator-voice", self.vars["narrator_voice"].get()]
-        threading.Thread(target=self.worker, args=(argv, out), daemon=True).start()
+        self._begin_job(argv, out, "Generating voice sample...")
 
     def sound_pack(self):
-        from tkinter import simpledialog
         url = simpledialog.askstring("Sound pack", "YouTube link of a sound effects video WITH chapters:", parent=self)
         if not url:
             return
         out = self.vars["out"].get().strip()
-        cands = [Path(out) / "sounds", Path(out).parent / "sounds"]   # reuse an existing sounds folder
+        cands = [Path(out) / "sounds", Path(out).parent / "sounds"]
         folder = str(next((c for c in cands if c.is_dir()), cands[1]))
         self.pack_folder = folder
-        self.btn.config(state="disabled")
-        self.log.delete("1.0", "end")
         self.last_find = False
         argv = ["--sound-pack", url.strip(), "--sound-dir", folder, "-o", out,
                 "--whisper-model", self.vars["whisper_model"].get()]
-        threading.Thread(target=self.worker, args=(argv, folder), daemon=True).start()
+        self._begin_job(argv, folder, "Building sound pack from YouTube chapters...")
 
     def sfx_preview(self):
         out = self.vars["out"].get().strip()
-        self.btn.config(state="disabled")
-        self.log.delete("1.0", "end")
         self.last_find = False
-        threading.Thread(target=self.worker, args=(["--sfx-preview", "-o", out], out), daemon=True).start()
+        self._begin_job(["--sfx-preview", "-o", out], out, "Building SFX preview...")
 
     def open_picker(self, out):
-        """After 'find': tick the moments to keep, set their order, then make the clips / Short from them."""
-        import json
-        import os
         pj = Path(out) / "picks.json"
         if not pj.exists():
             return
-        picks = sorted(json.loads(pj.read_text(encoding="utf-8")), key=lambda p: -p.get("score", 0))
+        picks = sorted(json.loads(pj.read_text(encoding="utf-8")),
+                       key=lambda p: -(p.get("viral_score") or p.get("score", 0)))
         win = tk.Toplevel(self)
-        win.title("Pick your moments")
-        win.geometry("900x560+40+30")
+        win.title("ClipForge Studio — Pick Viral Moments")
+        win.geometry("960x580+40+30")
+        win.configure(bg=BG)
         win.transient(self)
         win.lift()
         win.focus_force()
-        ttk.Label(win, text="Tick the moments to keep. 'Order' = position in the Short (1 = first; for Top 5, "
-                  "first = #5 ... last = #1). 'View' opens the preview picture.", wraplength=780).pack(
-            anchor="w", padx=10, pady=6)
-        box = ttk.Frame(win)
-        box.pack(fill="both", expand=True, padx=10)
+        ttk.Label(win, text="Tick the moments to render. Use Nudge(s) (e.g. -5 or +5) to shift timing. "
+                  "Click View to inspect the frame strip.", wraplength=880).pack(anchor="w", padx=12, pady=8)
+        box = ttk.Frame(win, style="Card.TFrame", padding=10)
+        box.pack(fill="both", expand=True, padx=12)
         rows = []
-        ttk.Label(box, text="Keep").grid(row=0, column=0)
-        ttk.Label(box, text="Order").grid(row=0, column=1)
-        ttk.Label(box, text="Nudge(s)").grid(row=0, column=2)
-        ttk.Label(box, text="Label on the list (2-4 words, optional)").grid(row=0, column=3, sticky="w")
-        ttk.Label(box, text="Viral Score & Moment").grid(row=0, column=4, sticky="w")
+        for col, txt in enumerate(("Keep", "Order", "Nudge(s)", "Label (2-4 words)", "Viral Score & Moment")):
+            ttk.Label(box, text=txt, style="Head.TLabel").grid(row=0, column=col, sticky="w", padx=4, pady=(0, 6))
         for i, p in enumerate(picks, 1):
             keep = tk.BooleanVar(value=i <= 5)
             order = tk.StringVar(value=str(i) if i <= 5 else "")
             nudge = tk.StringVar(value="0")
             label = tk.StringVar(value="")
-            ttk.Checkbutton(box, variable=keep).grid(row=i, column=0)
-            ttk.Entry(box, textvariable=order, width=4).grid(row=i, column=1, padx=3)
-            ttk.Entry(box, textvariable=nudge, width=5).grid(row=i, column=2, padx=3)
+            ttk.Checkbutton(box, variable=keep).grid(row=i, column=0, padx=4)
+            ttk.Entry(box, textvariable=order, width=4).grid(row=i, column=1, padx=4)
+            ttk.Entry(box, textvariable=nudge, width=5).grid(row=i, column=2, padx=4)
             ttk.Entry(box, textvariable=label, width=20).grid(row=i, column=3, padx=4, sticky="w")
-            vs_txt = f"{p['viral_score']}/100  " if p.get("viral_score") else ""
-            ttk.Label(box, text=f"{vs_txt}{p['who']}  {p['time']}   {p.get('quote', '')[:42]}").grid(
-                row=i, column=4, sticky="w")
+            vs_txt = f"🔥 {p['viral_score']}/100  " if p.get("viral_score") else ""
+            ttk.Label(box, text=f"{vs_txt}{p['who']}  {p['time']}   {p.get('quote', '')[:45]}",
+                      style="Card.TLabel").grid(row=i, column=4, sticky="w", padx=4)
             ttk.Button(box, text="View", command=lambda f=p["sheet"]: os.startfile(str(Path(out) / f))
                        if hasattr(os, "startfile") else None).grid(row=i, column=5, padx=4)
             rows.append((keep, order, nudge, p, label))
@@ -522,12 +600,12 @@ class App(tk.Tk):
             self.vars["moments"].set("")
             self.find_only.set(False)
             self.keep_order_next = True
-            if len(chosen) > 1 and not self.vars["make"].get().startswith("Compilation"):
-                pass   # separate clips of the picked moments
             self.vars["num"].set(str(len(chosen)))
             win.destroy()
             self.start()
-        ttk.Button(win, text="Make clips / Short from the ticked moments", command=make).pack(fill="x", padx=10, pady=8)
+
+        ttk.Button(win, text="🚀  Render Selected Viral Clips", style="Accent.TButton",
+                   command=make).pack(fill="x", padx=12, pady=10)
 
     def worker(self, argv, out):
         code = 0
@@ -552,6 +630,8 @@ class App(tk.Tk):
             for part in buf.replace("\r", "\n").splitlines():
                 if part.strip():
                     self.append(part + "\n")
+                    if "[clipforge]" in part:
+                        self.status_lbl.config(text=part.replace("[clipforge]", "").strip()[:95])
         self.after(150, self.poll)
 
     def append(self, s):
@@ -559,24 +639,28 @@ class App(tk.Tk):
         self.log.see("end")
 
     def done(self, code, out):
+        self.prog.stop()
         self.btn.config(state="normal")
         if code == 0 and getattr(self, "pack_folder", None):
             self.vars["stings"].set(self.pack_folder)
+            self.status_lbl.config(text=f"Sound pack saved to {self.pack_folder}")
             messagebox.showinfo("ClipForge", f"Sound pack saved in:\n{self.pack_folder}\n\nIt is now selected for "
-                                "'Sound at the end of each moment'.")
+                                "'End-of-moment sound stings'.")
             self.pack_folder = None
             return
         if code == 0 and getattr(self, "last_find", False):
+            self.status_lbl.config(text="Moments found — choose your favorites in the picker!")
             self.open_picker(out)
             return
         if code == 0:
-            if messagebox.askyesno("ClipForge", f"Done! Saved in:\n{out}\n\nOpen the folder?"):
+            self.status_lbl.config(text=f"Done! Clips saved in {out}")
+            if messagebox.askyesno("ClipForge Studio", f"Done! Viral clips saved in:\n{out}\n\nOpen the folder?"):
                 try:
-                    import os
-                    os.startfile(out)  # Windows
+                    os.startfile(out)
                 except Exception:
                     pass
         else:
+            self.status_lbl.config(text="Finished with an error — check the log below.")
             messagebox.showerror("ClipForge", "Something went wrong - see the log.")
 
 

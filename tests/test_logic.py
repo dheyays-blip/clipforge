@@ -256,11 +256,33 @@ def test_track_crop_expr_and_hormozi_ass():
     expr = cf.build_track_crop_expr([(0.0, 0.2), (5.0, 0.8), (10.0, 0.5)], 1920, 1080, 1080, 1920)
     assert "if(lt(t\\," in expr and "clip(" in expr, expr
     cl = cf.Clip(start=0, end=15, peak=8, score=2.0,
-                 words=[(1.0, 1.3, "um"), (1.5, 2.0, "no"), (2.1, 2.6, "way")],
-                 segments=[(1.0, 2.6, "um no way")])
+                 words=[(1.0, 1.3, "um"), (1.5, 2.0, "crazy"), (2.1, 2.6, "money")],
+                 segments=[(1.0, 2.6, "um crazy money")])
     ass = cf.build_ass(cl, 1080, 1920, "Arial Black", "WAIT FOR IT", "", True, "yellow",
-                       caption_style="hormozi", framing_mode="split")
-    assert "\\fscx116\\fscy116" in ass and "UM" not in ass and ",5,60,60,0,1" in ass, ass
+                       caption_style="submagic", framing_mode="split")
+    assert "\\fscx122\\fscy122" in ass and "UM" not in ass and ",5,80,80,0,1" in ass, ass
+    assert "🤯" in ass or "💰" in ass, ass
+
+
+def test_vtt_parser_and_story_miner_blocks_sponsors():
+    vtt = """WEBVTT
+
+00:00:15.000 --> 00:00:25.000
+This video is sponsored by NordVPN use my promo code for 20 percent off your first month
+
+00:01:30.000 --> 00:01:40.000
+Honestly the biggest mistake nobody talks about? Let me tell you the secret.
+
+00:01:40.000 --> 00:01:55.000
+Suddenly everything went wrong and it was crazy! Wait until you hear what actually happened!
+"""
+    segs = cf.parse_vtt_segments(vtt)
+    assert len(segs) == 3, segs
+    meta = {"duration": 200.0, "extractor_key": "Youtube", "was_live": False}
+    stories = cf.mine_transcript_stories(segs, meta, n=2, target_len=30.0)
+    assert len(stories) >= 1, stories
+    # Sponsor window (15-25s) must NEVER be selected
+    assert all(center > 60.0 for center, _, _ in stories), stories
 
 
 if __name__ == "__main__":

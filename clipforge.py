@@ -100,6 +100,24 @@ SPONSOR_CHAPTER_RE = re.compile(
     r"credits|subscribe|merch|patreon|nordvpn|surfshark|expressvpn|squarespace|audible|"
     r"raid\s+shadow|betterhelp|brilliant|skillshare|honey|factor\s+meals|athletic\s+greens)\b"
 )
+SPONSOR_TEXT_RE = re.compile(
+    r"(?i)(this video is sponsored by|today'?s sponsor|thanks to .* for sponsoring|"
+    r"use (my )?(promo )?code|link in the description.*(off|free|discount|trial)|"
+    r"check out (nordvpn|surfshark|expressvpn|squarespace|audible|betterhelp|brilliant|skillshare|raid shadow)|"
+    r"percent off your first|first month free|go to [a-z0-9-]+\.com/)"
+)
+AUTO_EMOJIS = {
+    "MONEY": "💰", "MILLION": "💸", "BILLION": "💸", "DOLLARS": "💵", "RICH": "💰", "PAISA": "💰",
+    "CRAZY": "🤯", "INSANE": "🤯", "MIND": "🤯", "SHOCKED": "😱", "SHOCKING": "😱", "KHATARNAK": "😱",
+    "FIRE": "🔥", "LIT": "🔥", "VIRAL": "🔥", "BRO": "🔥", "BHAI": "🔥",
+    "SECRET": "🤫", "TRUTH": "🎯", "SACH": "🎯", "EXPOSED": "🚨", "SCAM": "🚨",
+    "DEAD": "💀", "DIED": "💀", "KILLED": "💀", "FAIL": "💀", "WRONG": "❌", "MISTAKE": "❌", "GALATI": "❌",
+    "LAUGH": "😭", "FUNNY": "😂", "HAHAHA": "😂", "LMAO": "😂", "CRYING": "😭",
+    "WAIT": "⏳", "STOP": "🛑", "WARNING": "⚠️", "DANGER": "⚠️",
+    "WIN": "🏆", "WON": "🏆", "CHAMPION": "🏆", "BEST": "👑", "KING": "👑", "GOAT": "🐐",
+    "FAST": "⚡", "SPEED": "⚡", "LOVE": "❤️", "HEART": "❤️", "IDEA": "💡", "BRAIN": "🧠",
+    "HUNDRED": "💯", "NEVER": "🚫", "WORLD": "🌍", "GOD": "🙏", "POLICE": "🚓", "FIGHT": "🥊",
+}
 HOOK_TITLES = ["WAIT FOR IT...", "THIS WAS INSANE", "NO WAY THIS HAPPENED",
                "CLUTCH MOMENT", "UNBELIEVABLE", "DID THAT JUST HAPPEN?",
                "WATCH TILL THE END", "PURE CHAOS", "THE BEST MOMENT"]
@@ -521,7 +539,7 @@ def analyze_face_framing(path: str, start: float = 0.0, dur: float | None = None
         rx = float(np.median([p[1][0] for p in two_pairs]))
         ry = float(np.median([p[1][1] for p in two_pairs]))
         return {"mode": "split", "left": (lx, ly), "right": (rx, ry)}
-    # 2) Single-speaker smooth face tracking
+    # 2) Single-speaker shot-aware face tracking (snaps cleanly on camera cuts, smooths within shots)
     pts = []
     for rel_t, fbs in per_frame:
         if fbs:
@@ -529,16 +547,20 @@ def analyze_face_framing(path: str, start: float = 0.0, dur: float | None = None
             pts.append((rel_t, b[0] + b[2] / 2))
     if len(pts) < max(2, int(len(per_frame) * 0.25)):
         return {"mode": "crop"}
-    # Smooth with a deadzone so tiny head movements don't cause jitter
     smoothed = []
     cur_x = pts[0][1]
     for rel_t, cx in pts:
-        if abs(cx - cur_x) > 0.06:
+        jump = abs(cx - cur_x)
+        if jump > 0.24:
+            # Hard camera cut (e.g. Host on left -> Guest on right): snap immediately instead of sliding
+            if smoothed:
+                smoothed.append((max(smoothed[-1][0] + 0.05, rel_t - 0.08), cur_x))
+            cur_x = cx
+        elif jump > 0.06:
             cur_x = 0.65 * cx + 0.35 * cur_x
         smoothed.append((rel_t, cur_x))
-    # Downsample to at most 6 evenly-spaced knots for a compact, fast ffmpeg crop expression
-    if len(smoothed) > 6:
-        idxs = np.linspace(0, len(smoothed) - 1, 6).astype(int)
+    if len(smoothed) > 8:
+        idxs = np.linspace(0, len(smoothed) - 1, 8).astype(int)
         knots = [smoothed[j] for j in idxs]
     else:
         knots = smoothed
@@ -749,6 +771,166 @@ def is_edited_upload(meta: dict) -> bool:
     live = (meta.get("live_status") or "").lower()
     return not meta.get("was_live") and live not in ("was_live", "is_live", "post_live") and \
         "twitch" not in (meta.get("extractor_key") or "").lower() and float(meta.get("duration") or 0) < 3 * 3600
+
+
+def parse_vtt_segments(text: str) -> list[tuple[float, float, str]]:
+    """Parse WebVTT subtitle text into clean non-duplicate (start, end, text) segments."""
+    ts_re = re.compile(r"(\d{1,2}:)?(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(\d{1,2}:)?(\d{2}):(\d{2})[.,](\d{3})")
+    def to_s(h, m, s, ms):
+        return (int(h[:-1]) * 3600 if h else 0) + int(m) * 60 + int(s) + int(ms) / 1000.0
+    segs, cur_t, buf = [], None, []
+    for raw in text.splitlines():
+        line = raw.strip()
+        m = ts_re.search(line)
+        if m:
+            if cur_t and buf:
+                txt = re.sub(r"<[^>]+>", "", " ".join(buf))
+                txt = re.sub(r"\s+", " ", txt).strip()
+                if txt and (not segs or segs[-1][2] != txt):
+                    segs.append((cur_t[0], cur_t[1], txt))
+            cur_t = (to_s(m.group(1), m.group(2), m.group(3), m.group(4)),
+                     to_s(m.group(5), m.group(6), m.group(7), m.group(8)))
+            buf = []
+        elif not line:
+            if cur_t and buf:
+                txt = re.sub(r"<[^>]+>", "", " ".join(buf))
+                txt = re.sub(r"\s+", " ", txt).strip()
+                if txt and (not segs or segs[-1][2] != txt):
+                    segs.append((cur_t[0], cur_t[1], txt))
+            cur_t, buf = None, []
+        elif cur_t is not None and not line.isdigit():
+            buf.append(line)
+    if cur_t and buf:
+        txt = re.sub(r"<[^>]+>", "", " ".join(buf))
+        txt = re.sub(r"\s+", " ", txt).strip()
+        if txt and (not segs or segs[-1][2] != txt):
+            segs.append((cur_t[0], cur_t[1], txt))
+    # YouTube rolling auto-captions often overlap previous line's text; keep clean delta phrases
+    cleaned = []
+    for a, b, txt in segs:
+        if b <= a:
+            continue
+        if cleaned and txt.startswith(cleaned[-1][2]) and len(txt) > len(cleaned[-1][2]):
+            delta = txt[len(cleaned[-1][2]):].strip()
+            if delta:
+                cleaned.append((a, b, delta))
+        else:
+            cleaned.append((a, b, txt))
+    return cleaned
+
+
+def fetch_yt_transcript(src: str, meta: dict, workdir: Path, prefer_lang: str | None = None) -> list[tuple[float, float, str]]:
+    """Download YouTube's built-in captions/auto-captions in ~1 second (50 KB, zero video download!)
+    so ClipForge can scan the ENTIRE YouTube video for viral stories & sponsors before downloading video."""
+    if "youtube" not in (meta.get("extractor_key") or "").lower():
+        return []
+    subs = meta.get("subtitles") or {}
+    autos = meta.get("automatic_captions") or {}
+    prefs = ([prefer_lang] if prefer_lang else []) + ["en", "en-US", "en-GB", "hi", "en-orig"]
+    lang = next((l for l in prefs if l in subs), None) or next((l for l in prefs if l in autos), None)
+    if not lang:
+        return []
+    use_auto = lang not in subs
+    try:
+        import yt_dlp
+        sdir = Path(tempfile.mkdtemp(prefix="ytsub_", dir=workdir))
+        opts = {
+            "skip_download": True,
+            "writesubtitles": not use_auto,
+            "writeautomaticsub": use_auto,
+            "subtitleslangs": [lang],
+            "subtitlesformat": "vtt",
+            "quiet": True,
+            "no_warnings": True,
+            "outtmpl": str(sdir / "sub.%(ext)s"),
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([src])
+        vtt = next((f for f in sdir.glob("*.vtt") if f.is_file()), None)
+        segs = parse_vtt_segments(vtt.read_text(encoding="utf-8", errors="replace")) if vtt else []
+        shutil.rmtree(sdir, ignore_errors=True)
+        if segs:
+            log(f"  instant YouTube transcript: {len(segs)} lines ({lang}) scanned in <2s")
+        return segs
+    except Exception as e:
+        log(f"  (instant transcript skipped: {type(e).__name__})")
+        return []
+
+
+def mine_transcript_stories(segs: list[tuple[float, float, str]], meta: dict, n: int,
+                            target_len: float = 35.0, start=None, end=None,
+                            mentions: list | None = None) -> list[tuple[float, float, str]]:
+    """Scan an entire YouTube video's transcript to find the top self-contained viral stories
+    (opening hook + narrative turns + hype + heatmap/comment alignment, auto-skipping sponsor ad reads!).
+    Returns [(center_sec, score_0_to_1, reason)]."""
+    total = float(meta.get("duration") or (segs[-1][1] if segs else 0))
+    if not segs or total < 30.0:
+        return []
+    hm = meta.get("heatmap") or []
+    hm_arr = np.zeros(int(total) + 1, dtype=np.float32)
+    for h in hm:
+        try:
+            hm_arr[int(float(h["start_time"])):int(float(h["end_time"])) + 1] = float(h["value"])
+        except (KeyError, TypeError, ValueError):
+            pass
+    cm_times = [t for t, _, _ in (mentions or [])]
+    chapters = meta.get("chapters") or []
+    sponsor_spans = []
+    for ch in chapters:
+        if SPONSOR_CHAPTER_RE.search(str(ch.get("title") or "")):
+            try:
+                sponsor_spans.append((float(ch["start_time"]), float(ch["end_time"])))
+            except (KeyError, TypeError, ValueError):
+                pass
+    win = max(20.0, min(55.0, float(target_len)))
+    step = 10.0
+    lo_t = max(12.0, float(start or 0.0))
+    hi_t = min(total - 8.0, float(end)) if end else (total - 8.0)
+    cands = []
+    t = lo_t
+    while t + win * 0.5 <= hi_t:
+        w_end = min(hi_t, t + win)
+        w_segs = [g for g in segs if g[1] > t and g[0] < w_end]
+        if len(w_segs) >= 2:
+            full_txt = " ".join(g[2] for g in w_segs)
+            open_txt = " ".join(g[2] for g in w_segs[:max(1, len(w_segs) // 3)])
+            # Reject sponsor ad reads (in-transcript OR sponsor chapter)
+            in_sponsor = any(a <= (t + w_end) / 2 <= b for a, b in sponsor_spans) or bool(SPONSOR_TEXT_RE.search(full_txt))
+            if not in_sponsor:
+                sh, sh_hits = story_hook_score(full_txt)
+                open_sh, _ = story_hook_score(open_txt)
+                hs, h_hits = hype_score(full_txt)
+                wc = len(full_txt.split())
+                wps = wc / max(1.0, w_end - t)
+                hm_v = float(hm_arr[int(t):int(w_end) + 1].max()) if hm_arr.max() > 0 else 0.0
+                cm_v = sum(1.0 for ct in cm_times if t - 8 <= ct <= w_end + 8)
+                sc = (1.6 * min(open_sh, 4.0) + 1.1 * min(sh, 5.0) + 0.9 * min(hs, 5.0)
+                      + 2.8 * hm_v + 1.4 * min(cm_v, 3.0)
+                      + (1.0 if 1.8 <= wps <= 4.5 else -0.5)
+                      + (0.8 if "?" in open_txt else 0.0))
+                why_parts = []
+                if sh_hits:
+                    why_parts.append(f"hook '{sh_hits[0]}'")
+                if hm_v >= 0.65:
+                    why_parts.append("Most Replayed peak")
+                if cm_v >= 1:
+                    why_parts.append("viewer timestamp")
+                if h_hits:
+                    why_parts.append(f"reaction '{h_hits[0]}'")
+                cands.append(((t + w_end) / 2.0, sc, " + ".join(why_parts[:3]) or "strong story window"))
+        t += step
+    if not cands:
+        return []
+    cands.sort(key=lambda x: x[1], reverse=True)
+    mx = max(cands[0][1], 1e-6)
+    gap = max(win * 1.15, 30.0)
+    picked = []
+    for center_t, sc, why in cands:
+        if all(abs(center_t - o[0]) >= gap for o in picked):
+            picked.append((center_t, min(1.0, max(0.1, sc / mx)), why))
+        if len(picked) >= n:
+            break
+    return sorted(picked, key=lambda x: x[0])
 
 
 def chapter_moments(meta: dict, n: int, length: float, start=None, end=None) -> list[tuple[float, float]]:
@@ -2037,7 +2219,7 @@ FILLER_WORDS = {"UM", "UH", "UHH", "UMM", "ER", "ERR", "HMM"}
 
 def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, words_per_line=3,
               clean=True, comments=None, layout="blur", stickers=None, name_tag="",
-              caption_style="classic", framing_mode="crop"):
+              caption_style="classic", framing_mode="crop", auto_emojis=False):
     D = clip.dur
     style_mode = (caption_style or "classic").lower()
     cs = int(H * (0.040 if vertical else 0.06))
@@ -2046,7 +2228,15 @@ def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, wo
     cap_align = 2
     cap_border_style = 1
     cap_back = "&H96000000"
-    if style_mode == "hormozi" and vertical:
+    # Safe-zone margins on vertical Shorts/Reels: keep captions clear of right-side like/comment/share buttons
+    cap_ml = 80 if vertical else 60
+    cap_mr = 130 if vertical else 60
+    if style_mode == "submagic" and vertical:
+        cs = int(H * 0.050)
+        mv = int(H * 0.24)
+        words_per_line = 3
+        auto_emojis = True
+    elif style_mode == "hormozi" and vertical:
         cs = int(H * 0.048)
         mv = int(H * 0.23)
         words_per_line = 3
@@ -2063,6 +2253,7 @@ def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, wo
     if framing_mode == "split" and vertical:     # 2-speaker split-screen: keep captions cleanly on center seam
         cap_align = 5
         mv = 0
+        cap_mr = 80
     if COMPILE_STYLE["on"] and vertical:          # ranking Shorts: short centred captions
         cs, mv, cap_align = int(H * 0.048), int(H * 0.30), 2
     if layout == "stack":  # keep text off the streamer's face: put it on the seam below the facecam
@@ -2071,8 +2262,10 @@ def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, wo
         title_mv, comment_mv = int(H * (0.13 if vertical else 0.06)), int(H * (0.25 if vertical else 0.2))
     hl = {"yellow": "&H0000FFFF&", "green": "&H0000FF7F&", "red": "&H004040FF&",
           "cyan": "&H00FFFF00&", "pink": "&H00B469FF&"}.get(cap_color, "&H0000FFFF&")
-    cap_outline = max(4, cs // 10) if style_mode == "hormozi" else (max(8, cs // 5) if cap_border_style == 3 else max(3, cs // 12))
-    cap_shadow = max(3, cs // 18) if style_mode == "hormozi" else (0 if cap_border_style == 3 else max(2, cs // 25))
+    cap_outline = max(5, cs // 9) if style_mode in ("submagic", "hormozi") else (
+        max(8, cs // 5) if cap_border_style == 3 else max(3, cs // 12))
+    cap_shadow = max(4, cs // 16) if style_mode in ("submagic", "hormozi") else (
+        0 if cap_border_style == 3 else max(2, cs // 25))
     lines = [
         "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {W}", f"PlayResY: {H}",
         "WrapStyle: 0", "ScaledBorderAndShadow: yes", "",
@@ -2081,7 +2274,7 @@ def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, wo
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
         "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
         f"Style: Cap,{font},{cs},&H00FFFFFF,&H000000FF,&H00000000,{cap_back},-1,0,0,0,100,100,1,0,{cap_border_style},"
-        f"{cap_outline},{cap_shadow},{cap_align},60,60,{mv},1",
+        f"{cap_outline},{cap_shadow},{cap_align},{cap_ml},{cap_mr},{mv},1",
         f"Style: Title,{font},{ts},&H00101010,&H000000FF,&H0000D7FF,&H64000000,-1,0,0,0,100,100,1,0,3,"
         f"{max(8, ts // 4)},0,8,80,80,{title_mv},1",
         f"Style: Comment,{font},{int(ts * 0.9)},&H00FFFFFF,&H000000FF,&HB4000000,&H00000000,-1,0,0,0,100,100,1,0,3,"
@@ -2102,7 +2295,7 @@ def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, wo
     words = [(s - clip.start, e - clip.start, clean_caption_word(w).upper())
              for s, e, w in clip.words]
     words = [w for w in words if w[2]]
-    if style_mode in ("hormozi", "podcast"):
+    if style_mode in ("submagic", "hormozi", "podcast"):
         words = [w for w in words if w[2] not in FILLER_WORDS]
     if clean:
         words = [(a, b, censor(t)) for a, b, t in words]
@@ -2116,9 +2309,18 @@ def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, wo
         cur.append(w)
     if cur:
         chunks.append(cur)
+    last_emoji_t = -9.0
     for ci, ch in enumerate(chunks):
         next_start = chunks[ci + 1][0][0] if ci + 1 < len(chunks) else D
         chunk_end = min(ch[-1][1] + 0.25, next_start, D)
+        chunk_emoji = ""
+        if auto_emojis and ch[0][0] - last_emoji_t >= 2.2:
+            for _, _, wt in ch:
+                key_w = re.sub(r"[^A-Z0-9]", "", wt)
+                if key_w in AUTO_EMOJIS:
+                    chunk_emoji = AUTO_EMOJIS[key_w]
+                    last_emoji_t = ch[0][0]
+                    break
         for wi, (ws, we, _) in enumerate(ch):
             ev_end = ch[wi + 1][0] if wi + 1 < len(ch) else chunk_end
             if ev_end <= ws:
@@ -2126,19 +2328,26 @@ def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, wo
             parts = []
             for k, (_, _, txt) in enumerate(ch):
                 if k == wi:
-                    if style_mode == "hormozi":
+                    if style_mode == "submagic":
+                        parts.append(f"{{\\c{hl}\\fscx122\\fscy122\\b1}}{ass_clean(txt)}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}")
+                    elif style_mode == "hormozi":
                         parts.append(f"{{\\c{hl}\\fscx116\\fscy116}}{ass_clean(txt)}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}")
                     else:
                         parts.append(f"{{\\c{hl}}}{ass_clean(txt)}{{\\c&H00FFFFFF&}}")
                 else:
                     parts.append(ass_clean(txt))
-            if style_mode == "hormozi":
+            if style_mode == "submagic":
+                pop = "{\\fscx118\\fscy118\\t(0,85,\\fscx100\\fscy100)}" if wi == 0 else ""
+            elif style_mode == "hormozi":
                 pop = "{\\fscx114\\fscy114\\t(0,85,\\fscx100\\fscy100)}" if wi == 0 else ""
             elif style_mode in ("clean", "podcast"):
                 pop = ""
             else:
                 pop = "{\\fscx112\\fscy112\\t(0,90,\\fscx100\\fscy100)}" if wi == 0 else ""
-            lines.append(f"Dialogue: 0,{ass_time(ws)},{ass_time(ev_end)},Cap,,0,0,0,,{pop}{' '.join(parts)}")
+            line_txt = " ".join(parts)
+            if chunk_emoji:
+                line_txt = f"{chunk_emoji}\\N{line_txt}" if style_mode == "submagic" else f"{line_txt} {chunk_emoji}"
+            lines.append(f"Dialogue: 0,{ass_time(ws)},{ass_time(ev_end)},Cap,,0,0,0,,{pop}{line_txt}")
     for cs_, ce_, ctext in (comments or []):
         lines.append(f"Dialogue: 3,{ass_time(cs_)},{ass_time(ce_)},Comment,,0,0,0,,"
                      f"{{\\fad(150,200)\\fscx90\\fscy90\\t(0,150,\\fscx100\\fscy100)}}{ass_clean(ctext)}")
@@ -2352,9 +2561,16 @@ def video_filter(args, info, W, H, D, P, dark=None, bar=True, framing=None):
              f"[b]scale={W}:{H}:force_original_aspect_ratio=decrease[fg];"
              f"[bg][fg]overlay=(W-w)/2:(H-h)/2[v0]")
     chain = "[v0]"
-    if args.zoom and fmode != "split" and 0.5 < P < D - 0.5:
-        # quick punch-in on the peak moment
-        z = f"1+{args.zoom:.3f}*exp(-pow((in_time-{P:.2f})/0.45\\,2))"
+    if getattr(args, "video_polish", False):
+        # Pro Shorts color punch + crisp sharpening (like Submagic / OpusClip)
+        g += f";{chain}eq=contrast=1.05:saturation=1.10,unsharp=5:5:0.4[vp]"
+        chain = "[vp]"
+    dyn_zoom = getattr(args, "dynamic_zoom", False)
+    if (args.zoom or dyn_zoom) and fmode != "split" and D > 2.0:
+        # Peak punch-in + optional subtle periodic retention push-in (keeps talking-head Shorts visually alive)
+        peak_term = f"{args.zoom:.3f}*exp(-pow((in_time-{P:.2f})/0.45\\,2))" if (args.zoom and 0.5 < P < D - 0.5) else "0"
+        pulse_term = "+0.035*(0.5-0.5*cos(2*PI*in_time/7.0))" if dyn_zoom else ""
+        z = f"1+{peak_term}{pulse_term}"
         zy = "ih*0.18-(ih/zoom/2)" if args.layout == "stack" else "ih/2-(ih/zoom/2)"   # stack: zoom on the face
         g += (f";{chain}zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='max(0\\,{zy})':d=1:s={W}x{H}:fps={fps}[vz]")
         chain = "[vz]"
@@ -2475,7 +2691,8 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
                   comments=comments, layout=args.layout, stickers=[(m[0], m[2]) for m in memes],
                   name_tag=SOURCE_INFO["who"] if args.compile else "",
                   caption_style=getattr(args, "caption_style", "classic"),
-                  framing_mode=(framing or {}).get("mode", "crop")),
+                  framing_mode=(framing or {}).get("mode", "crop"),
+                  auto_emojis=getattr(args, "auto_emojis", False)),
         encoding="utf-8")
 
     music = None
@@ -2497,7 +2714,10 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
                     if a < 5.0 and censor(re.sub(r"[^\w']", "", w)) != re.sub(r"[^\w']", "", w)] \
         if (args.censor and args.bleep) else []
     mute = "".join(f",volume=enable='between(t,{a - 0.03:.2f},{b + 0.03:.2f})':volume=0" for a, b in early_swears)
-    af = [f"{game}aresample=48000,aformat=channel_layouts=stereo,volume={args.game_volume}{mute}[g0]"]
+    vpolish = (",highpass=f=75,afftdn=nf=-25,equalizer=f=3200:t=q:w=1.5:g=2.5,"
+               "acompressor=threshold=0.125:ratio=2.5:attack=10:release=120"
+               if getattr(args, "voice_polish", False) else "")
+    af = [f"{game}aresample=48000,aformat=channel_layouts=stereo{vpolish},volume={args.game_volume}{mute}[g0]"]
     g_label = "[g0]"
     mix_inputs = []
     if voices:
@@ -2583,13 +2803,52 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
             "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-t", f"{D:.3f}",
             "-movflags", "+faststart", str(main)]
     run(cmd, cwd=str(cdir))
-    # thumbnail at the peak
-    run([FFMPEG, "-y", "-v", "error", "-ss", f"{max(0, P):.2f}", "-i", str(main), "-frames:v", "1",
-         "-q:v", "2", str(out.with_suffix(".jpg"))])
+    # Smart Sharp-Face Thumbnail: scan frames around the peak and pick sharpest face frame (never mid-blink/blur)
+    pick_best_thumbnail(main, P, D, out.with_suffix(".jpg"), cdir)
     if post:
         story_edit(args, main, out, cdir, W, H, D, P, font, venc, flash=flash,
                    swears=swears if (args.censor and args.bleep) else [])
     return out, title
+
+
+def pick_best_thumbnail(video: Path, peak: float, dur: float, dst: Path, cdir: Path) -> None:
+    """Grab 7 candidate frames around the peak and keep the sharpest frame with a clear face."""
+    try:
+        import cv2
+        casc = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    except Exception:
+        run([FFMPEG, "-y", "-v", "error", "-ss", f"{max(0.0, peak):.2f}", "-i", str(video),
+             "-frames:v", "1", "-q:v", "2", str(dst)])
+        return
+    a = max(0.3, peak - 2.0)
+    b = min(max(a + 0.5, dur - 0.3), peak + 2.0)
+    best_score, best_img = -1.0, None
+    for idx_t, t in enumerate(np.linspace(a, b, 7)):
+        fp = cdir / f"thumb_cand_{idx_t}.jpg"
+        try:
+            run([FFMPEG, "-y", "-v", "error", "-ss", f"{float(t):.2f}", "-i", str(video),
+                 "-frames:v", "1", "-q:v", "2", str(fp)])
+            im = cv2.imread(str(fp))
+            fp.unlink(missing_ok=True)
+            if im is None:
+                continue
+            h0, w0 = im.shape[:2]
+            rw = 360
+            rh = max(64, int(h0 * rw / max(w0, 1)))
+            gray = cv2.cvtColor(cv2.resize(im, (rw, rh)), cv2.COLOR_BGR2GRAY)
+            sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+            faces = casc.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=4, minSize=(32, 32))
+            face_bonus = 1.6 if len(faces) > 0 else 1.0
+            sc = sharpness * face_bonus
+            if sc > best_score:
+                best_score, best_img = sc, im
+        except Exception:
+            fp.unlink(missing_ok=True)
+    if best_img is not None:
+        cv2.imwrite(str(dst), best_img, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    else:
+        run([FFMPEG, "-y", "-v", "error", "-ss", f"{max(0.0, peak):.2f}", "-i", str(video),
+             "-frames:v", "1", "-q:v", "2", str(dst)])
 
 
 def best_action_window(main: Path, P: float, D: float, win: float = 1.2) -> tuple[float, float]:
@@ -3726,8 +3985,16 @@ def main(argv=None):
                     default="none",
                     help="1-click tuning preset: youtube (Smart YT video), podcast (2-speaker split + jump-cuts), "
                          "gaming, livestream, top5")
-    ap.add_argument("--caption-style", choices=["classic", "hormozi", "clean", "podcast"], default="classic",
-                    help="caption visual style: hormozi (bold active-word pop), clean, podcast (pill), classic")
+    ap.add_argument("--caption-style", choices=["classic", "submagic", "hormozi", "clean", "podcast"], default="classic",
+                    help="caption visual style: submagic (bold pop + auto emojis), hormozi, clean, podcast, classic")
+    ap.add_argument("--auto-emojis", action="store_true",
+                    help="automatically pop matching emojis above/next to viral keywords in captions")
+    ap.add_argument("--voice-polish", action="store_true",
+                    help="studio podcast/YT audio chain (highpass + denoise + presence EQ + vocal compressor)")
+    ap.add_argument("--video-polish", action="store_true",
+                    help="cinema Shorts visual polish (subtle contrast + saturation + sharpness boost)")
+    ap.add_argument("--dynamic-zoom", action="store_true",
+                    help="subtle retention push-in motion on talking-head videos so frames never feel dead")
     ap.add_argument("--hinglish", action="store_true",
                     help="transcribe Hindi speech cleanly and render Romanized Hinglish captions (no English gibberish)")
     ap.add_argument("--jump-cuts", action="store_true",
@@ -3853,12 +4120,16 @@ def main(argv=None):
         if "--layout" not in raw_argv:
             args.layout = "smart_face"
         if "--caption-style" not in raw_argv:
-            args.caption_style = "hormozi"
+            args.caption_style = "submagic"
         if "--length" not in raw_argv:
             args.length = 35.0
         if "--no-motion-check" not in raw_argv:
             args.motion_check = False   # YT talking-head/story videos aren't gameplay
         args.jump_cuts = True
+        args.auto_emojis = True
+        args.voice_polish = True
+        args.video_polish = True
+        args.dynamic_zoom = True
     elif args.content_preset == "podcast":
         if "--layout" not in raw_argv:
             args.layout = "smart_face"
@@ -3868,6 +4139,8 @@ def main(argv=None):
             args.length = 45.0
         args.motion_check = False
         args.jump_cuts = True
+        args.voice_polish = True
+        args.video_polish = True
     elif args.content_preset == "gaming":
         if "--layout" not in raw_argv:
             args.layout = "auto"
@@ -3875,6 +4148,7 @@ def main(argv=None):
             args.caption_style = "hormozi"
         if "--length" not in raw_argv:
             args.length = 25.0
+        args.video_polish = True
     elif args.content_preset == "top5":
         if "--compile" not in raw_argv:
             args.compile = args.num or 5
@@ -3882,6 +4156,7 @@ def main(argv=None):
             args.format = "top5"
         if "--caption-style" not in raw_argv:
             args.caption_style = "hormozi"
+        args.video_polish = True
     for name in ("start", "end"):   # "...or scan from / to" must be a time - a link there must not crash the run
         val = getattr(args, name)
         if val is not None and str(val).strip():
@@ -4005,6 +4280,40 @@ def main(argv=None):
                     jobs = [(max(0.0, m - 40), m + 40, 1, m, 0.0, 8.0, 5.0) for m in moments]
                 else:                 # typed / Twitch-clip times usually point a bit BEFORE the action
                     jobs = [(max(0.0, m - args.before), m + args.after, 1, m, 8.0, 3.0, 20.0) for m in moments]
+            elif is_url and is_edited_upload(fetch_meta(src_in)) and args.heatmap:
+                # GOD MODE for regular YouTube videos: scan instant YT transcript (<2s, 50 KB) + heatmap + comments
+                # + chapters (skipping sponsors!) BEFORE downloading any video, then grab ONLY the winning windows!
+                _ymeta = fetch_meta(src_in)
+                _ytotal = float(_ymeta.get("duration") or 0)
+                _ymentions = comment_mentions(src_in, _ymeta) if args.comments else []
+                _ysegs = fetch_yt_transcript(src_in, _ymeta, workdir, prefer_lang=args.language)
+                _gkey = getattr(args, "gemini_key", None) or os.environ.get("GEMINI_API_KEY", "")
+                _ai_picked = (gemini_pick_moments(_ysegs, _ytotal, _ymeta, sargs.num, _gkey,
+                                                  args.min_len, args.max_len)
+                              if (_gkey and _ysegs and not args.find_only) else [])
+                if _ai_picked:
+                    log("AI Viral Brain selected full-video YouTube stories: " +
+                        ", ".join(f"{fmt_time(c_.peak).split('.')[0]} ({c_.viral_score}/100)" for c_ in _ai_picked))
+                    jobs = [(max(0.0, c_.start - 12.0), min(_ytotal or (c_.end + 12.0), c_.end + 12.0),
+                             1, c_.peak, 0.0, 4.0, 12.0) for c_ in _ai_picked]
+                elif _ysegs and (stories := mine_transcript_stories(_ysegs, _ymeta, sargs.num, args.length,
+                                                                     parse_time(args.start), parse_time(args.end),
+                                                                     mentions=_ymentions)):
+                    b = a = min(90.0, max(args.length * 0.9 + 12.0, 45.0))
+                    log("YouTube Story Brain (transcript + heatmap + comments, sponsors skipped): " +
+                        ", ".join(f"{fmt_time(t).split('.')[0]} [{why}]" for t, _, why in stories))
+                    log(f"Downloading only ~{b + a:.0f}s around each of {len(stories)} winning story moments")
+                    jobs = [(max(0.0, t - b), t + a, 1, t, 0.0, 1.2, max(18.0, args.length * 0.6))
+                            for t, _, _ in stories]
+                elif (hm := viewer_moments(_ymeta, _ymentions, sargs.num, args.length,
+                                           parse_time(args.start), parse_time(args.end))):
+                    w = max(_ytotal / 100.0, 10.0)
+                    b = a = min(150.0, max(args.length * 0.8 + 10, w / 2 + 25))
+                    log("Viewers' best moments (Most replayed + comments + chapters): " +
+                        ", ".join(f"{fmt_time(t).split('.')[0]} ({v:.0%})" for t, v in hm))
+                    jobs = [(max(0.0, t - b), t + a, 1, t, 0.0, 0.6, max(20.0, w / 2)) for t, _ in hm]
+                else:
+                    jobs = [(parse_time(args.start), parse_time(args.end), sargs.num, None, 8.0, 3.0, 20.0)]
             elif is_url and args.heatmap and float(fetch_meta(src_in).get("duration") or 0) < 6 * 3600 and \
                     (hm := viewer_moments(
                     fetch_meta(src_in), comment_mentions(src_in, fetch_meta(src_in)) if args.comments else [],
