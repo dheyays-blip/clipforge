@@ -116,6 +116,12 @@ jobs:
           # narrator voice sample
           python clipforge.py --voice-sample -o ci_voice
           if (@(Get-ChildItem ci_voice -Filter "voice_sample.*").Count -ne 1) { throw "voice sample missing" }
+          # ClipForge 2.0 YouTube video preset: smart_face + hormozi captions + jump-cuts + viral kit
+          python clipforge.py ci_test.mp4 -m "0:50" --content-preset youtube --no-captions --preset ultrafast -o ci_v2
+          if ($LASTEXITCODE -ne 0) { throw "v2 youtube preset failed" }
+          if (@(Get-ChildItem ci_v2 -Filter "clip_*.mp4").Count -lt 1) { throw "v2 youtube clip missing" }
+          $kit = Get-Content (Get-ChildItem ci_v2 -Filter "clip_*.txt" | Select-Object -First 1).FullName -Raw
+          if ($kit -notmatch "VIRAL SCORE:") { throw "v2 viral score missing in posting kit" }
           $c1 = @(Get-ChildItem ci_out1 -Filter "clip_*.mp4").Count
           $c2 = @(Get-ChildItem ci_out2 -Filter "clip_*.mp4").Count
           $f2 = @(Get-ChildItem ci_out2 -Filter "FINAL_*.mp4").Count

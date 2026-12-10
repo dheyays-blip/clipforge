@@ -24,7 +24,7 @@ class _QueueWriter(io.TextIOBase):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("ClipForge - auto clipper")
+        self.title("ClipForge 2.0 - YouTube & Stream Auto Clipper")
         sh = self.winfo_screenheight()
         self.geometry(f"880x{min(980, sh - 120)}+40+10")
         self.q = queue.Queue()
@@ -57,17 +57,20 @@ class App(tk.Tk):
         self.vars = {}
         row = 0
 
-        def add(label, key, default="", browse=None, widget="entry", values=None):
+        def add(label, key, default="", browse=None, widget="entry", values=None, on_change=None, show=None):
             nonlocal row
             ttk.Label(f, text=label).grid(row=row, column=0, sticky="w", pady=3)
             v = tk.StringVar(value=default)
             self.vars[key] = v
             if widget in ("combo", "editcombo"):
-                ttk.Combobox(f, textvariable=v, values=values,
-                             state="readonly" if widget == "combo" else "normal").grid(
-                    row=row, column=1, sticky="ew")
+                cb = ttk.Combobox(f, textvariable=v, values=values,
+                                  state="readonly" if widget == "combo" else "normal")
+                cb.grid(row=row, column=1, sticky="ew")
+                if on_change:
+                    cb.bind("<<ComboboxSelected>>", lambda _e: on_change(v.get()))
             else:
-                ttk.Entry(f, textvariable=v).grid(row=row, column=1, sticky="ew")
+                kw = {"show": show} if show else {}
+                ttk.Entry(f, textvariable=v, **kw).grid(row=row, column=1, sticky="ew")
             if browse:
                 ttk.Button(f, text="Browse", command=lambda: self.browse(v, browse)).grid(
                     row=row, column=2, padx=4)
@@ -80,6 +83,14 @@ class App(tk.Tk):
             row += 1
 
         header("1. What to clip")
+        add("Quick Preset (1-click)", "preset", "YouTube Video (Smart)", widget="combo",
+            values=["YouTube Video (Smart)", "Podcast / Interview", "Gaming Video",
+                    "Livestream / IRL", "Top 5 Countdown", "Custom"],
+            on_change=self.apply_preset)
+        ttk.Label(f, foreground="#666", text="Pick a preset to auto-fill the best layout, captions, length & jump-cuts "
+                  "(you can still tweak anything below).", wraplength=560).grid(
+            row=row, column=1, columnspan=2, sticky="w")
+        row += 1
         add("Video type", "mode", "Auto (picks for you)", widget="combo",
             values=["Auto (picks for you)", "Short video (5-45 min, e.g. YouTube)",
                     "Long video / stream (hours - Twitch, Kick or long YouTube)"])
@@ -126,11 +137,16 @@ class App(tk.Tk):
         add("Download quality", "quality", "720", widget="combo", values=["480", "720", "1080", "best"])
 
         header("3. Style")
-        add("Clip length (sec)", "length", "20")
-        add("Layout", "layout", "auto (stack if a facecam is found, else crop)", widget="combo",
-            values=["auto (stack if a facecam is found, else crop)", "crop", "stack", "blur",
+        add("Clip length (sec)", "length", "35")
+        add("Layout", "layout", "smart_face (track speaker / 2-person split)", widget="combo",
+            values=["smart_face (track speaker / 2-person split)",
+                    "auto (stack if a facecam is found, else crop)", "crop", "stack", "blur",
                     "landscape (wide - NOT for Shorts/Reels/Snap)"])
         add("Facecam box (empty = auto-detect)", "facecam", "")
+        add("Caption style", "caption_style", "hormozi (bold active-word pop)", widget="combo",
+            values=["hormozi (bold active-word pop)", "clean", "podcast", "classic"])
+        add("Caption language", "caption_lang", "Auto-detect", widget="combo",
+            values=["Auto-detect", "English (en)", "Hindi (hi)", "Hinglish (Hindi -> Roman)", "Spanish (es)"])
         add("Caption colour", "caption_color", "yellow", widget="combo",
             values=["yellow", "green", "red", "cyan", "pink"])
         add("Commentary (story narrator)", "commentary", "off", widget="editcombo", values=["off", "auto"])
@@ -154,6 +170,15 @@ class App(tk.Tk):
             values=["tiny", "base", "small", "medium"])
         self.captions = tk.BooleanVar(value=True)
         ttk.Checkbutton(f, text="Captions (Whisper)", variable=self.captions).grid(row=row, column=1, sticky="w")
+        row += 1
+        self.jump_cuts = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f, text="Auto jump-cuts: trim dead-air silences (>0.65s) for snappy YouTube Shorts pacing",
+                        variable=self.jump_cuts).grid(row=row, column=1, columnspan=2, sticky="w")
+        row += 1
+        add("AI Viral Brain key (optional Gemini)", "gemini_key", "", show="*")
+        ttk.Label(f, foreground="#666", text="Optional free key from aistudio.google.com — upgrades Viral Scores, "
+                  "hook titles & pinned comments. Leave empty for 100% offline mode.", wraplength=560).grid(
+            row=row, column=1, columnspan=2, sticky="w")
         row += 1
         header("4. Compilation style")
         add("Title header (2 lines, optional)", "header", "")
@@ -224,33 +249,86 @@ class App(tk.Tk):
         row += 1
         self.load_settings()
 
-    SETTINGS = Path.home() / ".clipforge_settings_v5.json"
+    SETTINGS = Path.home() / ".clipforge_settings_v6.json"
+
+    def apply_preset(self, name: str):
+        """1-click tuning for YouTube Videos, Podcasts, Gaming, Livestreams, or Top 5 Countdowns."""
+        if name.startswith("YouTube Video"):
+            self.vars["mode"].set("Auto (picks for you)")
+            self.vars["make"].set("Separate clips")
+            self.vars["length"].set("35")
+            self.vars["layout"].set("smart_face (track speaker / 2-person split)")
+            self.vars["caption_style"].set("hormozi (bold active-word pop)")
+            self.jump_cuts.set(True)
+            self.motion.set(False)
+            self.memes.set(False)
+        elif name.startswith("Podcast"):
+            self.vars["mode"].set("Auto (picks for you)")
+            self.vars["make"].set("Separate clips")
+            self.vars["length"].set("45")
+            self.vars["layout"].set("smart_face (track speaker / 2-person split)")
+            self.vars["caption_style"].set("podcast")
+            self.jump_cuts.set(True)
+            self.motion.set(False)
+            self.memes.set(False)
+        elif name.startswith("Gaming"):
+            self.vars["mode"].set("Auto (picks for you)")
+            self.vars["make"].set("Separate clips")
+            self.vars["length"].set("25")
+            self.vars["layout"].set("auto (stack if a facecam is found, else crop)")
+            self.vars["caption_style"].set("hormozi (bold active-word pop)")
+            self.jump_cuts.set(False)
+            self.motion.set(True)
+        elif name.startswith("Livestream"):
+            self.vars["mode"].set("Long video / stream (hours - Twitch, Kick or long YouTube)")
+            self.vars["make"].set("Separate clips")
+            self.vars["length"].set("25")
+            self.vars["layout"].set("auto (stack if a facecam is found, else crop)")
+            self.vars["caption_style"].set("hormozi (bold active-word pop)")
+            self.jump_cuts.set(False)
+            self.motion.set(True)
+        elif name.startswith("Top 5"):
+            self.vars["make"].set("Compilation - Top 5 countdown (#5 to #1)")
+            self.vars["num"].set("5")
+            self.vars["length"].set("25")
+            self.vars["layout"].set("auto (stack if a facecam is found, else crop)")
+            self.vars["caption_style"].set("hormozi (bold active-word pop)")
+            self.jump_cuts.set(False)
+            self.motion.set(True)
+            self.narrator.set(False)
 
     def load_settings(self):
         try:
             import json
             if self.SETTINGS.exists():
                 data = json.loads(self.SETTINGS.read_text(encoding="utf-8"))
-            else:   # carry over older settings (output folder etc.) but use the new cleaner defaults
+            else:   # carry over older settings (output folder, stings etc.) while adopting ClipForge 2.0 defaults
                 data = {}
-                for oldname in (".clipforge_settings_v4.json", ".clipforge_settings_v3.json",
-                                ".clipforge_settings_v2.json"):
+                for oldname in (".clipforge_settings_v5.json", ".clipforge_settings_v4.json",
+                                ".clipforge_settings_v3.json", ".clipforge_settings_v2.json"):
                     old = self.SETTINGS.with_name(oldname)
                     if old.exists():
                         data = json.loads(old.read_text(encoding="utf-8"))
                         break
-                for k in ("commentary", "layout", "music", "facecam"):
+                for k in ("commentary", "layout", "music", "facecam", "length", "make"):
                     data.pop(k, None)
             for k, v in data.items():
                 if k in self.vars and k not in ("input", "moments"):
                     self.vars[k].set(v)
+            if "jump_cuts" in data:
+                self.jump_cuts.set(bool(data["jump_cuts"]))
+            if "motion" in data:
+                self.motion.set(bool(data["motion"]))
         except Exception:
             pass
 
     def save_settings(self):
         try:
             import json
-            self.SETTINGS.write_text(json.dumps({k: v.get() for k, v in self.vars.items()}), encoding="utf-8")
+            payload = {k: v.get() for k, v in self.vars.items()}
+            payload["jump_cuts"] = self.jump_cuts.get()
+            payload["motion"] = self.motion.get()
+            self.SETTINGS.write_text(json.dumps(payload), encoding="utf-8")
         except Exception:
             pass
 
@@ -270,7 +348,21 @@ class App(tk.Tk):
                "-n", v["num"], "--length", v["length"], "--layout", v["layout"].split()[0],
                "--voiceover", v["voiceover"] or "off", "--voice", v["voice"],
                "--caption-color", v["caption_color"], "--whisper-model", v["whisper_model"],
+               "--caption-style", (v.get("caption_style") or "hormozi").split()[0],
                "--platform", v["platform"]]
+        cl = v.get("caption_lang", "")
+        if cl.startswith("Hinglish"):
+            cmd += ["--hinglish"]
+        elif "(en)" in cl:
+            cmd += ["--language", "en"]
+        elif "(hi)" in cl:
+            cmd += ["--language", "hi"]
+        elif "(es)" in cl:
+            cmd += ["--language", "es"]
+        if self.jump_cuts.get():
+            cmd += ["--jump-cuts"]
+        if v.get("gemini_key"):
+            cmd += ["--gemini-key", v["gemini_key"]]
         cmd += ["--commentary", v["commentary"] or "off"]
         mode = v.get("mode", "")
         cmd += ["--mode", "youtube" if mode.startswith(("Short", "YouTube")) else
@@ -388,30 +480,45 @@ class App(tk.Tk):
         rows = []
         ttk.Label(box, text="Keep").grid(row=0, column=0)
         ttk.Label(box, text="Order").grid(row=0, column=1)
-        ttk.Label(box, text="Label on the list (2-4 words, optional)").grid(row=0, column=2, sticky="w")
+        ttk.Label(box, text="Nudge(s)").grid(row=0, column=2)
+        ttk.Label(box, text="Label on the list (2-4 words, optional)").grid(row=0, column=3, sticky="w")
+        ttk.Label(box, text="Viral Score & Moment").grid(row=0, column=4, sticky="w")
         for i, p in enumerate(picks, 1):
             keep = tk.BooleanVar(value=i <= 5)
             order = tk.StringVar(value=str(i) if i <= 5 else "")
+            nudge = tk.StringVar(value="0")
             label = tk.StringVar(value="")
             ttk.Checkbutton(box, variable=keep).grid(row=i, column=0)
-            ttk.Entry(box, textvariable=order, width=4).grid(row=i, column=1, padx=4)
-            ttk.Entry(box, textvariable=label, width=22).grid(row=i, column=2, padx=4, sticky="w")
-            ttk.Label(box, text=f"{p['who']}  {p['time']}   score {p['score']:.2f}   {p.get('quote', '')[:40]}").grid(
-                row=i, column=3, sticky="w")
+            ttk.Entry(box, textvariable=order, width=4).grid(row=i, column=1, padx=3)
+            ttk.Entry(box, textvariable=nudge, width=5).grid(row=i, column=2, padx=3)
+            ttk.Entry(box, textvariable=label, width=20).grid(row=i, column=3, padx=4, sticky="w")
+            vs_txt = f"{p['viral_score']}/100  " if p.get("viral_score") else ""
+            ttk.Label(box, text=f"{vs_txt}{p['who']}  {p['time']}   {p.get('quote', '')[:42]}").grid(
+                row=i, column=4, sticky="w")
             ttk.Button(box, text="View", command=lambda f=p["sheet"]: os.startfile(str(Path(out) / f))
-                       if hasattr(os, "startfile") else None).grid(row=i, column=4, padx=4)
-            rows.append((keep, order, p, label))
+                       if hasattr(os, "startfile") else None).grid(row=i, column=5, padx=4)
+            rows.append((keep, order, nudge, p, label))
 
         def make():
-            chosen = [(int(o.get()) if o.get().strip().isdigit() else 999, i, p, lb.get().strip())
-                      for i, (k, o, p, lb) in enumerate(rows) if k.get()]
+            chosen = [(int(o.get()) if o.get().strip().isdigit() else 999, i, nd.get().strip(), p, lb.get().strip())
+                      for i, (k, o, nd, p, lb) in enumerate(rows) if k.get()]
             if not chosen:
                 messagebox.showerror("ClipForge", "Tick at least one moment", parent=win)
                 return
             chosen.sort()
+            out_lines = []
+            for _, _, nd_s, p, lb in chosen:
+                t_str = p["time"]
+                try:
+                    shift_s = float(nd_s) if nd_s else 0.0
+                    if abs(shift_s) >= 0.5:
+                        base_s = clipforge.parse_time(t_str) or 0.0
+                        t_str = clipforge.fmt_time(max(0.0, base_s + shift_s)).split(".")[0]
+                except ValueError:
+                    pass
+                out_lines.append(f"{p['link']} | {t_str}" + (f" | {lb}" if lb else ""))
             self.links.delete("1.0", "end")
-            self.links.insert("1.0", "\n".join(f"{p['link']} | {p['time']}" + (f" | {lb}" if lb else "")
-                                                for _, _, p, lb in chosen))
+            self.links.insert("1.0", "\n".join(out_lines))
             self.vars["moments"].set("")
             self.find_only.set(False)
             self.keep_order_next = True

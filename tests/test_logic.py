@@ -192,6 +192,77 @@ def test_chat_never_full_download_on_long_streams():
     print("chat gating ok")
 
 
+def test_partial_chat_coverage_no_bias():
+    import numpy as np
+    # Chat only covers first 30 hops out of 400 (7.5% coverage) -> must NOT bias peak to start
+    rate = np.zeros(400, dtype=np.float32)
+    rate[5:25] = 20.0
+    b = cf.chat_boost(rate)
+    assert float(b.max()) == 0.0, b.max()
+
+
+def test_hinglish_and_caption_word_clean():
+    h = cf.devanagari_to_hinglish("अरे भाई मर गया!")
+    assert "bha" in h.lower() and "mar" in h.lower() and "gay" in h.lower(), h
+    assert cf.devanagari_to_hinglish("already english") == "already english"
+    # Devanagari matras must be preserved in caption word cleaning
+    cleaned = cf.clean_caption_word("भाई!")
+    assert "ा" in cleaned and "ी" in cleaned, cleaned
+
+
+def test_youtube_chapters_skip_sponsors():
+    meta = {
+        "duration": 900,
+        "extractor_key": "Youtube",
+        "was_live": False,
+        "chapters": [
+            {"title": "Intro", "start_time": 0, "end_time": 40},
+            {"title": "Sponsor - NordVPN", "start_time": 120, "end_time": 210},
+            {"title": "The Crazy Twist", "start_time": 300, "end_time": 550},
+            {"title": "Final Reveal", "start_time": 600, "end_time": 860},
+            {"title": "Outro", "start_time": 860, "end_time": 900},
+        ],
+    }
+    got = [t for t, _ in cf.viewer_moments(meta, [], 2, 30)]
+    assert len(got) == 2 and all(not (120 <= t <= 210) for t in got), got
+
+
+def test_story_hooks_and_viral_score():
+    sc, hits = cf.story_hook_score("Honestly the biggest mistake? Nobody talks about this, but wait!")
+    assert sc >= 4.0 and "biggest mistake" in hits and "nobody talks about" in hits, (sc, hits)
+    cl = cf.Clip(start=0, end=32, peak=20, score=4.0,
+                 text="Honestly the biggest mistake? Nobody talks about this!",
+                 words=[(i * 0.4, i * 0.4 + 0.3, w) for i, w in enumerate("a " * 80 if False else ["word"] * 80)],
+                 segments=[(0, 4, "Did you know this?")])
+    vs, why = cf.compute_viral_score(cl)
+    assert 65 <= vs <= 98 and "hook" in why, (vs, why)
+
+
+def test_jump_cuts_and_time_remap():
+    import numpy as np
+    # 20s clip: speech 0-6s, dead silence 6-11s (5s pause), speech 11-18s
+    loud = np.full(40, -55.0, dtype=np.float32)
+    loud[0:12] = -15.0
+    loud[22:36] = -15.0
+    words = [(0.5, 1.0, "hello"), (4.5, 5.5, "world"), (11.5, 12.0, "back"), (16.5, 17.5, "again")]
+    keeps = cf.find_speech_keeps(loud, 0.0, 20.0, words, min_silence=0.65, pad=0.14)
+    assert len(keeps) == 2, keeps
+    # Timestamp at 12.0s should map earlier after cutting the ~5s silence
+    mapped = cf.remap_time_for_keeps(12.0, keeps)
+    assert 6.0 <= mapped <= 8.5, (keeps, mapped)
+
+
+def test_track_crop_expr_and_hormozi_ass():
+    expr = cf.build_track_crop_expr([(0.0, 0.2), (5.0, 0.8), (10.0, 0.5)], 1920, 1080, 1080, 1920)
+    assert "if(lt(t\\," in expr and "clip(" in expr, expr
+    cl = cf.Clip(start=0, end=15, peak=8, score=2.0,
+                 words=[(1.0, 1.3, "um"), (1.5, 2.0, "no"), (2.1, 2.6, "way")],
+                 segments=[(1.0, 2.6, "um no way")])
+    ass = cf.build_ass(cl, 1080, 1920, "Arial Black", "WAIT FOR IT", "", True, "yellow",
+                       caption_style="hormozi", framing_mode="split")
+    assert "\\fscx116\\fscy116" in ass and "UM" not in ass and ",5,60,60,0,1" in ass, ass
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
