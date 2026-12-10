@@ -205,9 +205,9 @@ def test_hinglish_and_caption_word_clean():
     h = cf.devanagari_to_hinglish("अरे भाई मर गया!")
     assert "bha" in h.lower() and "mar" in h.lower() and "gay" in h.lower(), h
     assert cf.devanagari_to_hinglish("already english") == "already english"
-    # Devanagari matras must be preserved in caption word cleaning
-    cleaned = cf.clean_caption_word("भाई!")
-    assert "ा" in cleaned and "ी" in cleaned, cleaned
+    # Devanagari matras (combining marks) must be preserved in caption word cleaning
+    assert cf.clean_caption_word("भाई!") == "भाई!"
+    assert cf.clean_caption_word("नहीं!") == "नहीं!"
 
 
 def test_youtube_chapters_skip_sponsors():
