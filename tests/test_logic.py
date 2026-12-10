@@ -259,7 +259,7 @@ def test_track_crop_expr_and_hormozi_ass():
                  words=[(1.0, 1.3, "um"), (1.5, 2.0, "crazy"), (2.1, 2.6, "money")],
                  segments=[(1.0, 2.6, "um crazy money")])
     ass = cf.build_ass(cl, 1080, 1920, "Arial Black", "WAIT FOR IT", "", True, "yellow",
-                       caption_style="submagic", framing_mode="split")
+                       caption_style="submagic", framing_mode="split", auto_emojis=True)
     assert "\\fscx122\\fscy122" in ass and "UM" not in ass and ",5,80,80,0,1" in ass, ass
     assert "🤯" in ass or "💰" in ass, ass
 

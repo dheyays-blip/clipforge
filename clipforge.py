@@ -2248,7 +2248,6 @@ def build_ass(clip: Clip, W, H, font, title, outro_text, vertical, cap_color, wo
         cs = int(H * 0.050)
         mv = int(H * 0.24)
         words_per_line = 3
-        auto_emojis = True
     elif style_mode == "hormozi" and vertical:
         cs = int(H * 0.048)
         mv = int(H * 0.23)
@@ -3273,7 +3272,7 @@ def moment_line(k: int, m: dict, total_n: int, fmt: str) -> str:
 
 
 def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str = "best-of",
-                      font: str = "Arial Black", max_total: float = 90.0, keep_order: bool = False,
+                      font: str = "Arial Black", max_total: float = 145.0, keep_order: bool = False,
                       narrator: bool = False, voice: str = "en-US-BrianNeural", custom_lines: str = "",
                       stings: str = "builtin", ranking_list: bool = True, header: str = "") -> Path | None:
     """One vertical Short from the top-n moments (hard cuts).
@@ -3458,10 +3457,7 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
             sticker, scol = next(((e, c_) for e, c_ in STICKER_POOL if e not in used_stickers), (sticker, scol))
         used_stickers.add(sticker)
         m["sticker"] = sticker
-        if st_f:
-            ev.append(f"Dialogue: 2,{ass_time(at_sting)},{ass_time(m['dur'])},Sticker,,0,0,0,,"
-                      f"{{\\c{scol}\\fscx40\\fscy40\\t(0,150,\\fscx120\\fscy120)\\t(150,260,"
-                      f"\\fscx100\\fscy100)}}{sticker}")
+        # Keep compilation frames clean & human-edited: play the realistic meme sound sting without hollow B&W libass emoji glyphs
         if m.get("peak_rel", 0) > 6.0:   # payoff comes later: tell them to stay
             ev.append(f"Dialogue: 2,{ass_time(0.2)},{ass_time(1.6)},Wait,,0,0,0,,{{\\fad(100,200)}}WAIT FOR IT...")
         ass_file(f"seg{i}.ass", ev)
@@ -3568,22 +3564,23 @@ def build_compilation(made: list, n: int, outdir: Path, workdir: Path, fmt: str 
         h2 = f"MOMENTS IN {place.upper()}" if place else "MOMENTS"
     else:
         h1, h2 = "1 IN A BILLION", f"{(who1 if len(whos) == 1 else 'STREAMER').upper()} MOMENTS"
-    hsz, lsz = int(H * 0.042), int(H * 0.03)
-    num_col = {5: "&H002020FF&", 4: "&H0000A5FF&", 3: "&H0000FFFF&", 2: "&H0000E000&", 1: "&H0000D7FF&"}
+    hsz, lsz = int(H * 0.042), int(H * 0.032)
+    # NeverMissClip pro medal colors: 1=Gold (top), 2=Silver, 3=Bronze, 4-5=Clean White (fills bottom-up 5 -> 1!)
+    num_col = {1: "&H0000D7FF&", 2: "&H00D8D8D8&", 3: "&H00388CE0&", 4: "&H00FFFFFF&", 5: "&H00FFFFFF&"}
     evs = [f"Dialogue: 3,{ass_time(0)},{ass_time(total_d)},Head,,0,0,0,,"
            f"{ass_clean(h1.strip())}\\N{{\\c&H0000E5FF&}}{ass_clean(h2.strip())}"]
     if fmt == "top5" and ranking_list:
         def lab(m):
-            return ass_clean(m["label"][:22]) + " " + m.get("sticker", MOODS[m["mood"]][1])
-        for j in range(n_m):   # while moment j plays: revealed slots show their label, the rest stay empty
+            return ass_clean(m["label"][:24])
+        for j in range(n_m):   # 1. at the top ... N. at the bottom; fills from N. UP to 1. as countdown plays!
             a_, b_ = starts[first_seg + j], starts[first_seg + j] + durs_p[first_seg + j]
             rows = []
-            for slot in range(n_m, 0, -1):          # 5. at the top ... 1. at the bottom
-                idx = n_m - slot
+            for slot in range(1, n_m + 1):          # 1. Gold at top ... 5. at bottom
+                idx = n_m - slot                    # j=0 plays #5 (idx=0 -> slot=5), j=n_m-1 plays #1 (idx=n_m-1 -> slot=1)
                 col = num_col.get(slot, "&H00FFFFFF&")
                 txt = lab(chosen[idx]) if idx <= j else ""
                 rows.append(f"{{\\c{col}}}{slot}.{{\\c&H00FFFFFF&}} {txt}")
-            evs.append(f"Dialogue: 1,{ass_time(a_)},{ass_time(b_)},List,,0,0,0,,{{\\pos(28,{int(H * 0.17)})}}"
+            evs.append(f"Dialogue: 1,{ass_time(a_)},{ass_time(b_)},List,,0,0,0,,{{\\pos(34,{int(H * 0.165)})}}"
                        + "\\N".join(rows))
     evs.append(f"Dialogue: 4,{ass_time(max(0.0, total_d - 2.0))},{ass_time(total_d)},Follow,,0,0,0,,"
                f"{{\\fad(150,0)\\fscx80\\fscy80\\t(0,180,\\fscx100\\fscy100)}}FOLLOW FOR MORE")
@@ -4183,7 +4180,6 @@ def main(argv=None):
         if "--no-motion-check" not in raw_argv:
             args.motion_check = False   # YT talking-head/story videos aren't gameplay
         args.jump_cuts = True
-        args.auto_emojis = True
         args.voice_polish = True
         args.video_polish = True
         args.dynamic_zoom = True
