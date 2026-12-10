@@ -1,7 +1,14 @@
-# ClipForge — auto clipper for streams & gameplay
+# ⚡ ClipForge Studio v3.0 — Free Local AI Clipper for YouTube Videos, Podcasts & Streams
 
-Give it a long stream / gameplay video → it finds the best moments and gives you finished,
-ready-to-post short clips (TikTok / Shorts / Reels) plus one combined highlight video.
+Turn any YouTube video, podcast, interview, or long Twitch/Kick/YouTube stream into viral, ready-to-upload vertical Shorts, Reels, and Spotlight clips — **100% free and local** on your PC (with an optional free Gemini API key boost).
+
+## What's New in ClipForge Studio v3.0
+- **Instant YouTube Story Brain + Sponsor Blocker:** Scans YouTube's built-in transcript in **<2 seconds** before downloading video, skips sponsor ad-reads (chapters + in-speech ads), fuses with Most Replayed & top viewer comments, and downloads only the winning clip windows.
+- **1-Click Presets + Modern Dark Studio UI:** `YouTube Video Pro`, `Podcast / Interview`, `Gaming Video`, `Livestream / IRL`, and `Top 5 Countdown` — plus headless CLI mode (`ClipForge.exe <url> --content-preset youtube --log-file run.log`).
+- **Shot-Aware Face Tracking & 2-Speaker Split-Screen (`--layout smart_face`):** Smoothly locks onto speakers across camera cuts and builds clean top/bottom split-screens on genuine 2-person podcasts (never splits crowds).
+- **Submagic Captions + Auto Emojis + Hindi/Hinglish Fix:** Bold active-word pop captions (`submagic`, `hormozi`, `clean`, `podcast`), safe-zone margins, auto keyword emojis, and built-in Devanagari → Hinglish transliteration.
+- **Broadcast Studio Polish & Retention Engine:** Auto jump-cuts (with suspense guard), 3-second scroll-stopper hook banner, studio voice mastering (highpass + denoise + presence EQ + compressor + `-14 LUFS`), cinema color/sharpening, dynamic retention zoom, RAM sharp-face thumbnails, and `UPLOAD_ORDER.txt` ranked by Viral Score (0–100).
+- **Realistic Meme SFX & Top 5 Compilations:** Layered SFX with reverb, natural-voice meme hits, custom sound-pack builder from YouTube chapters, fixed 2-line headers, and live 5→1 ranking lists.
 
 ## What it does automatically
 | Step | What happens |

@@ -2452,14 +2452,44 @@ def remap_time_for_keeps(t: float, keeps: list[tuple[float, float]]) -> float:
     return acc
 
 
+def make_viral_hook(clip: Clip) -> str:
+    """Generate a punchy 3-6 word scroll-stopper hook banner from what's actually said (never generic creator name)."""
+    if getattr(clip, "ai_hook_title", ""):
+        return clip.ai_hook_title
+    txt = (clip.text or "").strip()
+    if not txt:
+        return ""
+    # 1) Money / huge stakes mentioned -> ultra high-CTR hook
+    m_money = re.search(r"(\$[\d,]+(?:\s*(?:million|billion|thousand|k|m))?|\b\d+\s*(?:million|billion|thousand)\s*dollars?\b)", txt, re.I)
+    if m_money:
+        amt = m_money.group(1).upper()
+        return f"WAIT FOR THIS {amt} MOMENT 😱"
+    # 2) Best punchy quote (3-7 words) with hook/question/exclamation
+    best, best_s = None, -1.0
+    for a, b, seg in (clip.segments or []):
+        ws = seg.split()
+        if not 3 <= len(ws) <= 7:
+            continue
+        sh, _ = story_hook_score(seg)
+        hs, _ = hype_score(seg)
+        sc = sh * 1.4 + hs + (1.2 if "?" in seg else 0.0) + (0.6 if "!" in seg else 0.0)
+        if sc > best_s:
+            best, best_s = seg, sc
+    if best and best_s >= 0.8:
+        clean_b = re.sub(r"[^\w' ?!$-]", "", best).strip().upper()
+        if 3 <= len(clean_b.split()) <= 7:
+            return clean_b
+    return ""
+
+
 def apply_jump_cuts(src: str, info: dict, clip: Clip, loud: np.ndarray | None, cdir: Path,
                     fps: int = 30) -> tuple[str, float, bool]:
-    """Trim dead-air pauses >= 0.65s inside a clip and remap words/segments/peak to the tighter cut."""
+    """Trim boring dead-air pauses >= 0.75s inside a clip while preserving dramatic suspense (never under 12s or 65%)."""
     D = clip.dur
-    keeps = find_speech_keeps(loud, clip.start, clip.end, clip.words)
+    keeps = find_speech_keeps(loud, clip.start, clip.end, clip.words, min_silence=0.75, pad=0.16)
     kept_d = sum(b - a for a, b in keeps)
     trimmed = D - kept_d
-    if len(keeps) < 2 or trimmed < 0.8 or kept_d < max(6.0, 0.5 * D):
+    if len(keeps) < 2 or trimmed < 0.8 or kept_d < max(12.0, 0.65 * D):
         return src, clip.start, False
     # Cap segments to avoid oversized filter graphs
     if len(keeps) > 25:
@@ -2624,7 +2654,8 @@ def render_clip(args, src, info, clip: Clip, idx: int, outdir: Path, workdir: Pa
         clip.framing = framing
         log(f"  smart framing: {framing.get('mode', 'crop')}")
 
-    title = args.title if args.title else (clip.ai_hook_title or (make_title(clip, idx) if args.auto_title else ""))
+    hook_auto = make_viral_hook(clip) if getattr(args, "hook_banner", False) else ""
+    title = args.title if args.title else (clip.ai_hook_title or hook_auto or (make_title(clip, idx) if args.auto_title else ""))
     name_for_file = title or make_title(clip, idx)
     outro = "" if args.compile else (args.outro or "")   # compilations: outro card at the end only
     if args.censor and title:
@@ -3883,6 +3914,15 @@ def process_job(args, tr, font, src_in, workdir, outdir, start_s, end_s, n, cent
                 if c.all_words:   # captions cover the whole (wider) cut
                     c.words = [w for w in c.all_words if w[0] >= c.start - 0.05 and w[1] <= c.end + 0.05]
                     c.segments = [g for g in c.all_segs if g[1] > c.start and g[0] < c.end]
+            elif (getattr(args, "content_preset", "none") in ("youtube", "podcast")
+                  or args.layout == "smart_face" or getattr(args, "hook_banner", False)):
+                # Standalone YT / Podcast Shorts: clean Setup -> Climax -> Payoff story cut + tight loop ending
+                story_cut(c, sl, calm, end_t, dur, min_len=max(15.0, min_len), max_len=max(45.0, max_len), sting_room=0.35)
+                if c.all_words:
+                    c.words = [w for w in c.all_words if w[0] >= c.start - 0.05 and w[1] <= c.end + 0.05]
+                    c.segments = [g for g in c.all_segs if g[1] > c.start and g[0] < c.end]
+                    if c.words and c.end - c.words[-1][1] > 0.35:
+                        c.end = min(dur, c.words[-1][1] + 0.25)   # tight seamless loop ending
             else:
                 c.start = max(c.start, c.peak - 10.0)          # short build-up, get to the point
                 c.end = min(max(end_t, c.peak + 3.0), c.start + 35.0, dur)
@@ -4006,6 +4046,8 @@ def main(argv=None):
                     help="studio podcast/YT audio chain (highpass + denoise + presence EQ + vocal compressor)")
     ap.add_argument("--video-polish", action="store_true",
                     help="cinema Shorts visual polish (subtle contrast + saturation + sharpness boost)")
+    ap.add_argument("--hook-banner", action="store_true",
+                    help="show a punchy 2.8s scroll-stopper hook banner at the top of each clip")
     ap.add_argument("--dynamic-zoom", action="store_true",
                     help="subtle retention push-in motion on talking-head videos so frames never feel dead")
     ap.add_argument("--hinglish", action="store_true",
@@ -4097,7 +4139,9 @@ def main(argv=None):
     ap.add_argument("--voice-volume", type=float, default=1.6)
     ap.add_argument("--game-volume", type=float, default=1.0)
     ap.add_argument("--zoom", type=float, default=0.10, help="punch-in zoom amount at peak (0 = off)")
-    ap.add_argument("--no-progress-bar", dest="progress_bar", action="store_false")
+    ap.add_argument("--progress-bar", dest="progress_bar", action="store_true",
+                    help="add a burned-in bottom yellow progress bar (off by default: YouTube Shorts already has a red bar)")
+    ap.add_argument("--no-progress-bar", dest="progress_bar", action="store_false", help=argparse.SUPPRESS)
     ap.add_argument("--no-reel", dest="reel", action="store_false", help="don't build the FINAL videos")
     ap.add_argument("--platform", choices=["all", "youtube", "insta", "snap"], default="all",
                     help="which FINAL videos to make (default all: YouTube Shorts, Instagram Reels, Snapchat)")
@@ -4125,7 +4169,7 @@ def main(argv=None):
     ap.add_argument("--end", default=None, help="only use the video up to this time, e.g. 2:30:00")
     ap.add_argument("--quality", choices=["360", "480", "720", "1080", "best"], default="720",
                     help="download quality for URLs (default 720 - smaller and faster)")
-    ap.set_defaults(flash=False, auto_title=False)
+    ap.set_defaults(flash=False, auto_title=False, progress_bar=False)
     args = ap.parse_args(argv)
     # Apply 1-click content preset defaults (only where user did not pass an explicit overriding flag)
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
@@ -4143,6 +4187,7 @@ def main(argv=None):
         args.voice_polish = True
         args.video_polish = True
         args.dynamic_zoom = True
+        args.hook_banner = True
     elif args.content_preset == "podcast":
         if "--layout" not in raw_argv:
             args.layout = "smart_face"
@@ -4154,6 +4199,7 @@ def main(argv=None):
         args.jump_cuts = True
         args.voice_polish = True
         args.video_polish = True
+        args.hook_banner = True
     elif args.content_preset == "gaming":
         if "--layout" not in raw_argv:
             args.layout = "auto"
@@ -4421,6 +4467,20 @@ def main(argv=None):
                 f"Pick the ones you like (copy their lines into the links box) to make the clips / Short.")
             return
         (outdir / "clips.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        if report:
+            ranked_rep = sorted(report, key=lambda r: -(r.get("viral_score") or 0))
+            order_lines = ["CLIPFORGE STUDIO — RECOMMENDED UPLOAD ORDER (BEST VIRAL SCORE FIRST)", "=" * 68, ""]
+            for rk, r in enumerate(ranked_rep, 1):
+                dur_r = max(0.0, float(r.get("end", 0)) - float(r.get("start", 0)))
+                order_lines.append(
+                    f"#{rk}  {r['file']}   | Viral {r.get('viral_score', 0)}/100 ({r.get('viral_why', '')})"
+                )
+                order_lines.append(f"     From: {r.get('start_hms', '')} (~{dur_r:.0f}s) | Framing: {r.get('framing', '')}")
+                if r.get("title"):
+                    order_lines.append(f"     Hook: {r['title']}")
+                order_lines.append(f"     Kit:  {Path(r['file']).with_suffix('.txt').name}")
+                order_lines.append("")
+            (outdir / "UPLOAD_ORDER.txt").write_text("\n".join(order_lines), encoding="utf-8-sig")
         log(f"Done! {len(outputs)} clip(s) in {outdir.resolve()}")
     finally:
         if args.keep_temp:

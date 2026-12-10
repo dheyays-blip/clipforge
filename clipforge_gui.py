@@ -38,7 +38,7 @@ class App(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("ClipForge Studio — AI YouTube & Stream Clipper")
+        self.title("ClipForge Studio v3.0 — AI YouTube & Stream Clipper")
         sh = self.winfo_screenheight()
         self.geometry(f"940x{min(960, sh - 90)}+40+10")
         self.configure(bg=BG)
@@ -232,6 +232,8 @@ class App(tk.Tk):
         check1("Cinema Video Polish (crisp color + sharpening for mobile feeds)", self.video_polish)
         self.dynamic_zoom = tk.BooleanVar(value=True)
         check1("Dynamic Retention Zoom (subtle slow push-ins so frames never feel dead)", self.dynamic_zoom)
+        self.hook_banner = tk.BooleanVar(value=True)
+        check1("3-Second Scroll-Stopper Hook Banner (auto viral title at top of frame 1)", self.hook_banner)
         self.find_only = tk.BooleanVar(value=False)
         check1("Find moments FIRST (fast preview strips + Viral Score picker before rendering)", self.find_only)
 
@@ -304,6 +306,8 @@ class App(tk.Tk):
         check2("Bleep swears in first 5s (protects YouTube reach)", self.bleep)
         self.censor = tk.BooleanVar(value=True)
         check2("Hide swear words in captions (F**K)", self.censor)
+        self.progress_bar = tk.BooleanVar(value=False)
+        check2("Burned-in bottom yellow progress bar (off by default — YouTube Shorts has its own red bar)", self.progress_bar)
 
     def apply_preset(self, name: str):
         if name.startswith("YouTube Video"):
@@ -317,6 +321,7 @@ class App(tk.Tk):
             self.voice_polish.set(True)
             self.video_polish.set(True)
             self.dynamic_zoom.set(True)
+            self.hook_banner.set(True)
             self.motion.set(False)
             self.memes.set(False)
         elif name.startswith("Podcast"):
@@ -330,6 +335,7 @@ class App(tk.Tk):
             self.voice_polish.set(True)
             self.video_polish.set(True)
             self.dynamic_zoom.set(False)
+            self.hook_banner.set(True)
             self.motion.set(False)
             self.memes.set(False)
         elif name.startswith("Gaming"):
@@ -343,6 +349,7 @@ class App(tk.Tk):
             self.voice_polish.set(False)
             self.video_polish.set(True)
             self.dynamic_zoom.set(False)
+            self.hook_banner.set(False)
             self.motion.set(True)
         elif name.startswith("Livestream"):
             self.vars["mode"].set("Long video / stream (hours - Twitch, Kick or long YouTube)")
@@ -355,6 +362,7 @@ class App(tk.Tk):
             self.voice_polish.set(False)
             self.video_polish.set(True)
             self.dynamic_zoom.set(False)
+            self.hook_banner.set(False)
             self.motion.set(True)
         elif name.startswith("Top 5"):
             self.vars["make"].set("Compilation - Top 5 countdown (#5 to #1)")
@@ -367,6 +375,7 @@ class App(tk.Tk):
             self.voice_polish.set(False)
             self.video_polish.set(True)
             self.dynamic_zoom.set(False)
+            self.hook_banner.set(False)
             self.motion.set(True)
             self.narrator.set(False)
 
@@ -387,7 +396,8 @@ class App(tk.Tk):
             for k, v in data.items():
                 if k in self.vars and k not in ("input", "moments"):
                     self.vars[k].set(v)
-            for bname in ("jump_cuts", "auto_emojis", "voice_polish", "video_polish", "dynamic_zoom", "motion"):
+            for bname in ("jump_cuts", "auto_emojis", "voice_polish", "video_polish", "dynamic_zoom",
+                          "hook_banner", "progress_bar", "motion"):
                 if bname in data:
                     getattr(self, bname).set(bool(data[bname]))
         except Exception:
@@ -396,7 +406,8 @@ class App(tk.Tk):
     def save_settings(self):
         try:
             payload = {k: v.get() for k, v in self.vars.items()}
-            for bname in ("jump_cuts", "auto_emojis", "voice_polish", "video_polish", "dynamic_zoom", "motion"):
+            for bname in ("jump_cuts", "auto_emojis", "voice_polish", "video_polish", "dynamic_zoom",
+                          "hook_banner", "progress_bar", "motion"):
                 payload[bname] = getattr(self, bname).get()
             self.SETTINGS.write_text(json.dumps(payload), encoding="utf-8")
         except Exception:
@@ -446,6 +457,10 @@ class App(tk.Tk):
             cmd += ["--video-polish"]
         if self.dynamic_zoom.get():
             cmd += ["--dynamic-zoom"]
+        if self.hook_banner.get():
+            cmd += ["--hook-banner"]
+        if self.progress_bar.get():
+            cmd += ["--progress-bar"]
         if v.get("gemini_key"):
             cmd += ["--gemini-key", v["gemini_key"]]
         cmd += ["--commentary", v["commentary"] or "off"]

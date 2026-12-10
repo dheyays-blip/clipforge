@@ -285,6 +285,16 @@ Suddenly everything went wrong and it was crazy! Wait until you hear what actual
     assert all(center > 60.0 for center, _, _ in stories), stories
 
 
+def test_viral_hook_banner_and_sponsor_apps():
+    cl_money = cf.Clip(start=0, end=25, peak=12, score=3.0,
+                       text="I offered them $2,000 to quit right now",
+                       segments=[(0, 5, "I offered them $2,000 to quit")])
+    hk = cf.make_viral_hook(cl_money)
+    assert "$2,000" in hk, hk
+    assert cf.SPONSOR_TEXT_RE.search("download Brawl Stars on Android or Apple right now")
+    assert not cf.SPONSOR_TEXT_RE.search("we are playing musical chairs for the final round")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
